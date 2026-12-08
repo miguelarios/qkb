@@ -13,6 +13,10 @@ function dot(a: number[], b: number[]): number {
   return a.reduce((sum, x, i) => sum + x * (b[i] ?? 0), 0);
 }
 
+function cosine(a: number[], b: number[]): number {
+  return dot(a, b) / Math.sqrt(dot(a, a) * dot(b, b));
+}
+
 describe("embed/llama integration (real model)", () => {
   it("ranks a relevant document over an off-topic one", async () => {
     const provider = new LlamaProvider(REPO, FILE, `${process.env.HOME}/.cache/qkb/models`, DIM);
@@ -112,6 +116,31 @@ describe("embed/llama integration (real model)", () => {
         `embedded 100 chunks in ${(elapsedMs / 1000).toFixed(2)}s ` +
           `(${chunksPerSec.toFixed(1)} chunks/s, incl. one-time model load)`,
       );
+    } finally {
+      provider.close?.();
+    }
+  }, 120_000);
+
+  // Regression for #74: with node-llama-cpp's default batchSize (512), an
+  // input over 512 tokens was encoded in slices and the vector came only
+  // from the last slice. Two inputs that differ only in their opening text,
+  // followed by the same long filler, then got near-identical vectors.
+  // The filler (~900 tokens) is well over 512, and each input stays under
+  // embeddinggemma's 2048-token context, so nothing is truncated.
+  it("reflects the start of an input longer than 512 tokens", async () => {
+    const provider = new LlamaProvider(REPO, FILE, `${process.env.HOME}/.cache/qkb/models`, DIM);
+    try {
+      const filler = (
+        "The quick brown fox jumps over the lazy dog near the old stone bridge " +
+        "while the autumn leaves drift slowly across the quiet, winding path. "
+      ).repeat(30);
+      const [a, b] = (await provider.embed([
+        `Recipe for sourdough bread with a long cold fermentation. ${filler}`,
+        `Configuring a reverse proxy with TLS certificates for a homelab. ${filler}`,
+      ])) as [number[], number[]];
+      const sim = cosine(a, b);
+      console.log(`cosine(A+filler, B+filler) = ${sim.toFixed(4)}`);
+      expect(sim).toBeLessThan(0.99);
     } finally {
       provider.close?.();
     }

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LlamaEmbeddingContextLike, LlamaEmbeddingLike } from "../../src/embed/llama.js";
-import { LlamaProvider } from "../../src/embed/llama.js";
+import { LlamaProvider, MAX_EMBED_CONTEXT } from "../../src/embed/llama.js";
 import * as models from "../../src/embed/models.js";
 
 // Mocks the ensureModel seam so the "no context/contextLoader" (real) path
@@ -333,5 +333,40 @@ describe("embed/llama", () => {
       contextSize: 2048,
       batchSize: 2048,
     });
+  });
+
+  // A GGUF with a large trained context must not get a context/batch that
+  // size: the compute buffer for a 32768-token batch can need tens of GB
+  // and fail at load. Both are capped, and truncation follows the cap.
+  it("caps contextSize and batchSize at MAX_EMBED_CONTEXT for large-context GGUFs", async () => {
+    vi.mocked(models.ensureModel).mockImplementationOnce(async () => "/unused/cache/big.gguf");
+    const fakeEmbeddingContext = {
+      getEmbeddingFor: vi.fn(async (_input: string) => ({ vector: Array(DIM).fill(0.1) })),
+      dispose: vi.fn(async () => undefined),
+    };
+    const fakeModel = {
+      trainContextSize: 32768,
+      tokenize: vi.fn((text: string) => text.split(" ").map((_, i) => i)),
+      detokenize: vi.fn((tokens: readonly number[]) => tokens.join(" ")),
+      createEmbeddingContext: vi.fn(async (_opts: unknown) => fakeEmbeddingContext),
+      dispose: vi.fn(async () => undefined),
+    };
+    loadModelMock.mockClear();
+    loadModelMock.mockResolvedValueOnce(fakeModel);
+
+    const p = new LlamaProvider("some-org/repo", FILE, "/unused/cache", DIM, {
+      docTemplate: "{t}",
+    });
+    const words = Array.from({ length: 20_000 }, (_, i) => `w${i}`);
+    await p.embed([words.join(" ")]);
+
+    expect(MAX_EMBED_CONTEXT).toBe(8192);
+    expect(fakeModel.createEmbeddingContext.mock.calls[0]?.[0]).toEqual({
+      contextSize: 8192,
+      batchSize: 8192,
+    });
+    // Truncation budget is the capped size minus the 8-token safety margin.
+    const sent = fakeEmbeddingContext.getEmbeddingFor.mock.calls[0]?.[0] ?? "";
+    expect(sent.split(" ")).toHaveLength(8192 - 8);
   });
 });
