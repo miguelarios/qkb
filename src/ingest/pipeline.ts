@@ -54,6 +54,7 @@ import { contentHash, Storage } from "../db/storage.js";
 import type { EmbeddingProvider } from "../embed/types.js";
 import { embeddingText, type IngestStats, renderFields } from "../types.js";
 import { chunkText } from "./chunker.js";
+import type { VectorImporter } from "./import.js";
 import { NoteDataError, parseNote } from "./parser.js";
 
 export interface IngestOptions {
@@ -78,6 +79,12 @@ export interface IngestOptions {
    * yield first) once per file; when aborted, the loop stops before the next
    * file and the deletion sweep / embedding-config commit are skipped. */
   signal?: AbortSignal;
+  /** `qkb ingest --import-from` (#60): other qkb databases to copy vectors
+   * from instead of embedding. Inline-embed path: each chunk found there is
+   * not sent to the provider. Both paths: after the walk, every chunk still
+   * without a vector is looked up too, so a later `qkb embed` only embeds
+   * what no source had. See src/ingest/import.ts for what must match. */
+  importFrom?: VectorImporter | null;
 }
 
 export interface EmbedOptions {
@@ -153,9 +160,36 @@ export async function ingestVault(
   cfg: Config,
   options: IngestOptions = {},
 ): Promise<IngestStats> {
-  const { provider = null, full = false, onProgress, onSkip, signal } = options;
+  const { provider = null, full = false, onProgress, onSkip, signal, importFrom = null } = options;
   const storage = new Storage(conn, cfg.vaultName);
   let rebuilt = false;
+
+  if (importFrom !== null) {
+    // Imported vectors must belong to the model this index is (or will be)
+    // embedded with, or they would be mixed with another model's vectors.
+    const model = importFrom.modelName;
+    const dim = importFrom.dimension;
+    if (provider !== null && (provider.modelName !== model || provider.dimension !== dim)) {
+      throw new Error(
+        `--import-from was opened for ${model} d${dim} but the provider is ` +
+          `${provider.modelName} d${provider.dimension}`,
+      );
+    }
+    if (provider === null) {
+      const committed = storage.storedEmbeddingConfig();
+      const tableDim = vectorTableDimension(conn);
+      if (
+        tableDim !== dim ||
+        (committed !== null && (committed[0] !== model || committed[1] !== dim))
+      ) {
+        const have = committed !== null ? `${committed[0]} d${committed[1]}` : `d${tableDim}`;
+        throw new Error(
+          `--import-from: this index holds vectors from ${have}, but the configured model is ` +
+            `${model} d${dim}. Run \`qkb embed --full\` first, or point the config at a new database.`,
+        );
+      }
+    }
+  }
 
   if (provider !== null && full) {
     // A --full re-embed always starts from a clean vector index at the
@@ -355,10 +389,25 @@ export async function ingestVault(
     let embeddings: number[][] | null = null;
     if (provider !== null) {
       const fieldsText = renderFields(note.fields ?? {});
-      embeddings =
-        chunks.length > 0
-          ? await provider.embed(chunks.map((c) => embeddingText(fieldsText, c.text)))
-          : [];
+      // Vectors an --import-from database already holds for this exact text
+      // are copied; only the rest go to the provider.
+      const vecs: (number[] | null)[] = chunks.map(
+        (c) => importFrom?.lookup(note.id, fieldsText, c.text) ?? null,
+      );
+      const missing = vecs.flatMap((v, j) => (v === null ? [j] : []));
+      if (missing.length > 0) {
+        const fresh = await provider.embed(
+          missing.map((j) =>
+            embeddingText(fieldsText, (chunks[j] as (typeof chunks)[number]).text),
+          ),
+        );
+        missing.forEach((j, k) => {
+          vecs[j] = fresh[k] as number[];
+        });
+      }
+      stats.vectorsImported = (stats.vectorsImported ?? 0) + chunks.length - missing.length;
+      stats.chunksEmbedded = (stats.chunksEmbedded ?? 0) + missing.length;
+      embeddings = vecs as number[][];
     }
     // Structural pass (provider === null): no embeddings — `qkb embed` fills
     // vectors in later. Inline-embed pass: vectors written alongside chunks.
@@ -427,6 +476,28 @@ export async function ingestVault(
     }
     storage.delete(gone);
     stats.deindexed++;
+  }
+
+  if (importFrom !== null) {
+    // Every chunk still without a vector — new notes from the structural
+    // pass, unchanged notes a previous run left pending, notes whose
+    // declared fields changed — is looked up in the source databases.
+    const found: [number, number[]][] = [];
+    for (const r of storage.pendingChunkRows()) {
+      const v = importFrom.lookup(r.documentId, r.fieldsText, r.chunkText);
+      if (v !== null) found.push([r.id, v]);
+    }
+    if (found.length > 0) {
+      if (provider === null && storage.storedEmbeddingConfig() === null) {
+        // Record whose vectors these are, so `qkb embed` refuses a later
+        // model change instead of mixing vectors (checked above to match).
+        storage.commitEmbeddingConfig(importFrom.modelName, importFrom.dimension);
+      }
+      for (let start = 0; start < found.length; start += 500) {
+        storage.writeVectors(found.slice(start, start + 500));
+      }
+      stats.vectorsImported = (stats.vectorsImported ?? 0) + found.length;
+    }
   }
 
   if (provider !== null && full) {
