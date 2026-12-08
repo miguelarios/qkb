@@ -101,7 +101,13 @@ export class VectorImporter {
             `--import-from: ${raw}: not a qkb database (${e instanceof Error ? e.message : String(e)})`,
           );
         }
-        const keep = VectorImporter.check(db, raw, modelName, dimension, onWarn);
+        let keep: boolean;
+        try {
+          keep = VectorImporter.check(db, raw, modelName, dimension, onWarn);
+        } catch (e) {
+          db.close(); // not in `sources` yet, so the outer catch would miss it
+          throw e;
+        }
         if (!keep) {
           db.close();
           continue;
