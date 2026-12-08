@@ -206,7 +206,16 @@ export class LlamaProvider implements EmbeddingProvider {
     // (not silent corruption), so left as-is for now rather than adding a
     // cap/clamp with no real GGUF to validate it against.
     const contextSize = model.trainContextSize;
-    const embeddingContext = await model.createEmbeddingContext({ contextSize });
+    // `batchSize: contextSize`: pooled embeddings need the whole input in
+    // ONE evaluation batch. node-llama-cpp otherwise defaults batchSize to
+    // min(contextSize, 512), so a longer input is evaluated in several
+    // batches and the pooled vector covers only part of it. `embedRaw`
+    // truncates every input to under `contextSize` tokens, so it always
+    // fits in one batch of this size.
+    const embeddingContext = await model.createEmbeddingContext({
+      contextSize,
+      batchSize: contextSize,
+    });
     return {
       contextSize,
       tokenize: (text) => model.tokenize(text),

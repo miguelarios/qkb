@@ -302,4 +302,36 @@ describe("embed/llama", () => {
       expect(opts.gpuLayers).toBeGreaterThanOrEqual(0);
     }
   });
+
+  // Regression (#74): node-llama-cpp defaults an embedding context's
+  // batchSize to min(contextSize, 512). Inputs longer than one batch were
+  // evaluated in several batches, so the pooled vector covered only part
+  // of a long chunk. The whole (truncated) input must fit in one batch.
+  it("creates the embedding context with batchSize equal to contextSize", async () => {
+    vi.mocked(models.ensureModel).mockImplementationOnce(
+      async () => "/unused/cache/embeddinggemma-300M-Q8_0.gguf",
+    );
+    const fakeEmbeddingContext = {
+      getEmbeddingFor: vi.fn(async () => ({ vector: Array(DIM).fill(0.1) })),
+      dispose: vi.fn(async () => undefined),
+    };
+    const fakeModel = {
+      trainContextSize: 2048,
+      tokenize: vi.fn((text: string) => text.split(" ").map((_, i) => i)),
+      detokenize: vi.fn((tokens: readonly number[]) => tokens.join(" ")),
+      createEmbeddingContext: vi.fn(async (_opts: unknown) => fakeEmbeddingContext),
+      dispose: vi.fn(async () => undefined),
+    };
+    loadModelMock.mockClear();
+    loadModelMock.mockResolvedValueOnce(fakeModel);
+
+    const p = new LlamaProvider("some-org/repo", FILE, "/unused/cache", DIM);
+    await p.embed(["hello world"]);
+
+    expect(fakeModel.createEmbeddingContext).toHaveBeenCalledTimes(1);
+    expect(fakeModel.createEmbeddingContext.mock.calls[0]?.[0]).toEqual({
+      contextSize: 2048,
+      batchSize: 2048,
+    });
+  });
 });
