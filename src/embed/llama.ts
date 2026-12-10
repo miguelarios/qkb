@@ -62,6 +62,10 @@ interface DisposableModel {
  * slice length back, so 8 is a generous, not a bare-minimum, cushion. */
 const EMBEDDING_SAFETY_MARGIN = 8;
 
+/** Upper bound on the embedding context (and batch) size requested from
+ * node-llama-cpp, whatever the GGUF's trained context. See `loadReal()`. */
+export const MAX_EMBED_CONTEXT = 8192;
+
 export interface LlamaProviderOptions {
   docTemplate?: string | null;
   queryTemplate?: string | null;
@@ -185,28 +189,28 @@ export class LlamaProvider implements EmbeddingProvider {
     // Request the context explicitly at the model's own trained size
     // (2048 for embeddinggemma-300M — matches the Python provider's
     // hardcoded `_N_CTX`, legacy/python/src/qkb/embed/local.py) rather than
-    // leaving it at node-llama-cpp's default `"auto"`, which adapts to
-    // available VRAM and can silently come out SMALLER than trained size.
-    // `embedRaw`'s truncation math below needs to know the real ceiling
-    // `getEmbeddingFor` will enforce; requesting a specific number makes
-    // that ceiling exactly what we asked for, instead of something we'd
-    // otherwise have no public way to read back (the real
-    // `LlamaEmbeddingContext` doesn't expose `contextSize` — it's a
-    // private field on its internal `LlamaContext`). A 2048-token context
-    // is a trivial VRAM cost for a 300M-parameter model, so there's no
-    // real downside to pinning it.
+    // node-llama-cpp's default `"auto"`, which adapts to available VRAM and
+    // can silently come out SMALLER. `embedRaw`'s truncation needs to know
+    // the real ceiling `getEmbeddingFor` enforces, and the real
+    // `LlamaEmbeddingContext` has no public way to read it back.
     //
-    // Minor/follow-up: this is uncapped — if embedding.local_gguf_repo/
-    // local_gguf_file is ever pointed at a GGUF with a much larger trained
-    // context (e.g. a multi-thousand-token LLM-scale context window
-    // instead of embeddinggemma's 2048), requesting that full size as a
-    // hard `number` here (vs `"auto"`) could exceed available VRAM.
-    // node-llama-cpp's own docs note a hard number "throw[s] an error" in
-    // that case rather than degrading — which is a clear, loud failure
-    // (not silent corruption), so left as-is for now rather than adding a
-    // cap/clamp with no real GGUF to validate it against.
-    const contextSize = model.trainContextSize;
-    const embeddingContext = await model.createEmbeddingContext({ contextSize });
+    // Capped at MAX_EMBED_CONTEXT: a GGUF with a large trained context
+    // (e.g. 32768) would otherwise get a batch that size too (see below),
+    // and the compute buffer for it can need tens of GB, failing at load
+    // with a misleading InsufficientMemoryError. Inputs beyond the cap are
+    // truncated by `embedRaw`, like any over-long input.
+    const contextSize = Math.min(model.trainContextSize, MAX_EMBED_CONTEXT);
+    // `batchSize: contextSize` (#74): node-llama-cpp defaults batchSize to
+    // min(contextSize, 512) and splits a longer input into separate
+    // llama_decode calls. For embeddinggemma (no KV memory) each slice is
+    // encoded on its own and each encode clears the pooled output, so the
+    // vector came only from the LAST <=512-token slice, with no context
+    // from earlier text. `embedRaw` truncates every input below
+    // `contextSize`, so it always fits in one batch.
+    const embeddingContext = await model.createEmbeddingContext({
+      contextSize,
+      batchSize: contextSize,
+    });
     return {
       contextSize,
       tokenize: (text) => model.tokenize(text),
