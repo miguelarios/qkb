@@ -45,6 +45,10 @@ export interface IngestStats {
   skipped: number;
   /** Notes skipped because they have no `id` (part of `skipped`). */
   withoutId?: number;
+  /** Chunks whose vector was copied from an `--import-from` database. */
+  vectorsImported?: number;
+  /** Chunks embedded by the provider during this run (inline-embed path). */
+  chunksEmbedded?: number;
 }
 
 /** A structurally-scored slice of a note's body, ready for embedding.

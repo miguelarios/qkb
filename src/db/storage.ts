@@ -347,14 +347,21 @@ export class Storage {
    * the work queue for `qkb embed`. The text carries the note's declared
    * fields as a header (see `embeddingText`). */
   pendingChunks(): [number, string][] {
-    const rows = this.conn
+    return this.pendingChunkRows().map((r) => [r.id, embeddingText(r.fieldsText, r.chunkText)]);
+  }
+
+  /** The chunks without a vector, with the parts their embedded text is
+   * built from kept apart — for matching them against another database
+   * (`qkb ingest --import-from`). */
+  pendingChunkRows(): { id: number; documentId: string; chunkText: string; fieldsText: string }[] {
+    return this.conn
       .prepare(
-        "SELECT c.id AS id, c.chunk_text AS chunk_text, d.fields_text AS fields_text " +
+        "SELECT c.id AS id, c.document_id AS documentId, c.chunk_text AS chunkText, " +
+          "d.fields_text AS fieldsText " +
           "FROM chunks c JOIN documents d ON d.id = c.document_id " +
           "WHERE c.id NOT IN (SELECT chunk_id FROM chunks_vec) ORDER BY c.id",
       )
-      .all() as { id: number; chunk_text: string; fields_text: string }[];
-    return rows.map((r) => [r.id, embeddingText(r.fields_text, r.chunk_text)]);
+      .all() as { id: number; documentId: string; chunkText: string; fieldsText: string }[];
   }
 
   /** Insert embeddings for the given chunk ids in one transaction. Each call

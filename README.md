@@ -354,6 +354,13 @@ Note `id`s are unique across all vaults: the same id in a second vault is
 skipped and reported as a duplicate, exactly like a duplicate within one
 vault. A note moved from one vault to another is followed (not re-embedded).
 
+**Merging databases you built separately.** Listing several vaults in one
+config with a new `database.path` starts an empty index. `qkb ingest
+--import-from old-a.db old-b.db` copies the vectors those databases already
+hold for unchanged notes (same embedding model and dimension), so `qkb embed`
+only embeds what changed. See [Merging separate
+databases](docs/GUIDE.md#merging-separate-databases).
+
 ## Ranking and related notes
 
 Keyword search weighs where a word appears, not just whether it does: a
