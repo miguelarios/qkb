@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { LlamaProvider } from "../../src/embed/llama.js";
+import { ensureModel } from "../../src/embed/models.js";
+import { applyTemplate, defaultFormats } from "../../src/embed/templates.js";
 
 // Ports legacy/python/tests/test_local_provider_integration.py. Real
 // llama.cpp inference: downloads the ~310MB GGUF to ~/.cache/qkb/models on
@@ -11,6 +13,10 @@ const DIM = 768;
 
 function dot(a: number[], b: number[]): number {
   return a.reduce((sum, x, i) => sum + x * (b[i] ?? 0), 0);
+}
+
+function cosine(a: number[], b: number[]): number {
+  return dot(a, b) / Math.sqrt(dot(a, a) * dot(b, b));
 }
 
 describe("embed/llama integration (real model)", () => {
@@ -114,6 +120,80 @@ describe("embed/llama integration (real model)", () => {
       );
     } finally {
       provider.close?.();
+    }
+  }, 120_000);
+
+  // Regression for #74: with node-llama-cpp's default batchSize (512), an
+  // input over 512 tokens was encoded in 512-token slices and the vector
+  // came only from the LAST slice. Two documents open with a few sentences
+  // on clearly different topics, then share the same long filler. Both are
+  // padded to the same token length, so without the fix their last slices
+  // are the same pure-filler tokens at the same positions: their vectors
+  // match and neither query can rank its own document first. With the fix
+  // the whole input is pooled, so each query prefers its own document.
+  // Token counts come from the model's own tokenizer and are asserted, so
+  // the test can't silently stop exercising the >512-token path, or start
+  // exercising truncation (embeddinggemma's context is 2048).
+  it("reflects the start of an input longer than 512 tokens", async () => {
+    const cacheDir = `${process.env.HOME}/.cache/qkb/models`;
+    const provider = new LlamaProvider(REPO, FILE, cacheDir, DIM);
+    const { getLlama } = await import("node-llama-cpp");
+    const llama = await getLlama();
+    const model = await llama.loadModel({ modelPath: await ensureModel(REPO, FILE, cacheDir) });
+    try {
+      const [docFmt] = defaultFormats(provider.modelName);
+      const countTokens = (text: string): number =>
+        model.tokenize(applyTemplate(docFmt, text)).length;
+
+      const openingA =
+        "Baking sourdough bread starts with a lively starter of flour and water. " +
+        "Mix the dough, fold it every half hour, and let it proof overnight in the fridge. " +
+        "Bake it in a preheated cast iron pot so the crust turns dark and crisp.";
+      const openingB =
+        "Adjusting a bicycle rear derailleur fixes chains that skip between gears. " +
+        "Set the high and low limit screws, then turn the barrel adjuster on the cable. " +
+        "Shift through every cog while pedaling until the chain moves cleanly.";
+      const filler = (
+        "The quick brown fox jumps over the lazy dog near the old stone bridge " +
+        "while the autumn leaves drift slowly across the quiet, winding path. "
+      ).repeat(40);
+
+      // Pad the shorter opening, one short word at a time, until both full
+      // inputs tokenize to the same length.
+      let padA = "";
+      let padB = "";
+      const docA = () => `${openingA}${padA} ${filler}`;
+      const docB = () => `${openingB}${padB} ${filler}`;
+      for (let i = 0; i < 50 && countTokens(docA()) !== countTokens(docB()); i++) {
+        if (countTokens(docA()) < countTokens(docB())) padA += " so";
+        else padB += " so";
+      }
+      const lenA = countTokens(docA());
+      const lenB = countTokens(docB());
+      const openTokens = Math.max(countTokens(openingA + padA), countTokens(openingB + padB));
+      // Start of the last 512-token slice the unfixed code pooled from.
+      const lastSliceStart = Math.floor((lenA - 1) / 512) * 512;
+      console.log(
+        `tokens: A=${lenA}, B=${lenB}, opening<=${openTokens}, last slice starts at ${lastSliceStart}`,
+      );
+      expect(lenA).toBe(lenB);
+      expect(openTokens).toBeGreaterThanOrEqual(40);
+      expect(lenA).toBeGreaterThan(512);
+      expect(lenA).toBeLessThan(1800);
+      expect(lastSliceStart).toBeGreaterThan(openTokens);
+
+      const [a, b] = (await provider.embed([docA(), docB()])) as [number[], number[]];
+      const qBread = await provider.embedQuery("how long to proof sourdough dough overnight");
+      const qBike = await provider.embedQuery("bike chain skipping gears derailleur adjustment");
+      console.log(
+        `bread query: A=${cosine(qBread, a).toFixed(4)} B=${cosine(qBread, b).toFixed(4)}; ` +
+          `bike query: A=${cosine(qBike, a).toFixed(4)} B=${cosine(qBike, b).toFixed(4)}`,
+      );
+      expect(cosine(qBread, a)).toBeGreaterThan(cosine(qBread, b));
+      expect(cosine(qBike, b)).toBeGreaterThan(cosine(qBike, a));
+    } finally {
+      provider.close?.();
+      await model.dispose();
     }
   }, 120_000);
 });
