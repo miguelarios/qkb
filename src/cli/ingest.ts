@@ -26,6 +26,7 @@ import type { Command } from "commander";
 import { configuredVaults } from "../config.js";
 import { Storage } from "../db/storage.js";
 import { getProvider } from "../embed/provider.js";
+import { VectorImporter } from "../ingest/import.js";
 import { embedPending, ingestVault } from "../ingest/pipeline.js";
 import { createDownloadProgressRenderer, createProgressRenderer } from "./progress.js";
 import { action, cfg, openDb, shorten } from "./shared.js";
@@ -74,9 +75,23 @@ export function summarizeSkips(skips: Array<[string, string]>, verbose: boolean)
   return lines;
 }
 
-export async function runIngest(opts: { full?: boolean; verbose?: boolean }): Promise<void> {
+export async function runIngest(opts: {
+  full?: boolean;
+  verbose?: boolean;
+  importFrom?: string[];
+}): Promise<void> {
   const cfgObj = cfg();
   const conn = openDb(cfgObj);
+
+  // --import-from (#60): the provider is only asked for its model name and
+  // dimension (constructing one never loads or downloads a model).
+  let importer: VectorImporter | null = null;
+  if (opts.importFrom && opts.importFrom.length > 0) {
+    const provider = await getProvider(cfgObj);
+    importer = VectorImporter.open(opts.importFrom, provider.modelName, provider.dimension, (msg) =>
+      console.error(`⚠ ${msg}`),
+    );
+  }
 
   const skips: Array<[string, string]> = [];
   const vaults = configuredVaults(cfgObj);
@@ -107,10 +122,12 @@ export async function runIngest(opts: { full?: boolean; verbose?: boolean }): Pr
       onProgress,
       onSkip,
       signal: controller.signal,
+      importFrom: importer,
     });
   } finally {
     process.off("SIGINT", onSigint);
     renderer.stop();
+    importer?.close();
   }
 
   if (controller.signal.aborted) {
@@ -123,6 +140,12 @@ export async function runIngest(opts: { full?: boolean; verbose?: boolean }): Pr
   }
   summary += `  (${stats.scanned} scanned)`;
   console.log(summary);
+  if (importer !== null) {
+    console.log(
+      `✓ imported ${stats.vectorsImported ?? 0} vector(s) from ${importer.sourceCount} ` +
+        `database(s)`,
+    );
+  }
 
   if (stats.withoutId) {
     console.log(`${stats.withoutId} note(s) have no \`id\` and were not indexed`);
@@ -223,6 +246,10 @@ export function registerIngestCommands(program: Command): void {
     .description("Build the keyword index (fast, no model needed). Run `qkb embed` after.")
     .option("--full", "re-chunk every note (e.g. after changing chunk settings)")
     .option("-v, --verbose", "list every skipped note")
+    .option(
+      "--import-from <db...>",
+      "copy vectors for unchanged chunks from other qkb databases (same model) instead of re-embedding",
+    )
     .action(action(runIngest));
 
   program

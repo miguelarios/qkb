@@ -261,6 +261,38 @@ searched only when named, or with `--all-vaults` / `all_vaults: true`.
 With `qkb mcp --watch` or `qkb watch` running, the `ingest` and `embed` steps
 happen on their own.
 
+## Merging separate databases
+
+If you ran qkb once per vault (one config and one database each) and now list
+those vaults together in one config, the new database starts without vectors.
+Point `qkb ingest` at the old databases so it copies their vectors instead of
+re-embedding every note:
+
+```bash
+qkb ingest --import-from ~/qkb/personal.db ~/qkb/work.db   # or repeat the flag
+qkb embed                                                  # embeds only what was not found
+```
+
+A vector is copied only when it is certain to be the one `qkb embed` would
+compute: the same note `id`, the same chunk text, the same declared field
+values (they are part of the embedded text), and the old database was embedded
+with the same model and dimension as the current config. Anything else (an
+edited note, changed chunk settings, a changed declared field) is embedded
+fresh. The summary says how many vectors were imported.
+
+- The old databases are opened read-only and are not changed.
+- A path that does not exist, or a file that is not a qkb database of the
+  current index format, is an error.
+- A database embedded with another model or dimension, or not embedded at
+  all, is skipped with a warning; the run continues with the others.
+- The import is refused when the target database already holds vectors from a
+  different model than the configured one.
+- The embedding `doc_template` is not recorded in a database, so it can't be
+  compared: only import from databases built with the same template setting.
+
+The flag can be given on any later `ingest` too: it also fills chunks that an
+earlier run left waiting for `qkb embed`.
+
 ## Example configuration
 
 A vault with web clips, meeting notes and project notes (synthetic values):
