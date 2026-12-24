@@ -430,6 +430,8 @@ interface EmbeddingProvider {
 
 All providers apply the same per-model asymmetric prompt templates (`src/embed/templates.ts`), overridable with `doc_template` / `query_template`. `modelName` is recorded in `embedding_config`, so switching provider or model forces `qkb embed --full`.
 
+`ollama` and `openai` share one HTTP call (`src/embed/http.ts`). `query_timeout` (120 s) and `doc_timeout` (300 s per batch of 32) limit the whole call, retries and pauses included, so retrying never extends the wait and a timeout is not retried. The defaults are long on purpose: a cold Ollama loads the model during the first query and abandons the load if the client hangs up, and a slow CPU needs minutes per batch. Dropped connections and HTTP 429, 502, 503 and 504 are retried with doubling pauses (`retries`, at most 2 for a query). `Retry-After` is obeyed up to 60 s for documents and 10 s for a query; a longer one fails at once and is reported.
+
 **Model switching**: The `embedding_config` table tracks which model produced the current embeddings. If the configured model differs from what's stored, the ingestion pipeline requires a `--full` re-embed. This prevents mixing vectors from incompatible models.
 
 **Default model**: `embeddinggemma` (300M params, 768 dimensions, 100+ languages including Spanish, local, zero API cost — and the same model QMD defaults to). It runs comfortably on CPU-only hardware (verified target: Ryzen 3900X), so the GPU-less server deployment works. Alternatives, one config line away: `nomic-embed-text` (~140M, faster, English-focused) and `qwen3-embedding:0.6b` (1024d, strongest multilingual quality, slower on CPU). Switching models forces a full re-embed via the `embedding_config` check — at personal-vault scale that costs minutes, so it's not a one-way door. The default `llama` provider runs it in-process via node-llama-cpp (a ~1s model load per CLI invocation, loaded once for the MCP server); `provider = "ollama"` with `model = "embeddinggemma"` uses the same model on an Ollama host, which is how the container image embeds.
@@ -818,6 +820,9 @@ embedding:
   local_gguf_file: embeddinggemma-300M-Q8_0.gguf
   model_cache_dir: ~/.cache/qkb/models
   openai_base_url: ""                 # empty = unset; API key from env only (QKB_OPENAI_API_KEY), never in the file
+  query_timeout: 120                  # ollama/openai: seconds, retries included (max 300)
+  doc_timeout: 300                    # ollama/openai: seconds per batch of 32, retries included (max 300)
+  retries: 4                          # ollama/openai: dropped connection or HTTP 429/502/503/504
   # doc_template / query_template: optional "{t}" prompt templates
 
 chunking:

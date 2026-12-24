@@ -155,6 +155,9 @@ embedding:
   local_gguf_file: embeddinggemma-300M-Q8_0.gguf
   model_cache_dir: ~/.cache/qkb/models
   openai_base_url: ""                                  # optional override (empty = unset)
+  query_timeout: 120                                   # ollama/openai: seconds for one query, retries included (max 300)
+  doc_timeout: 300                                     # ollama/openai: seconds for one batch of 32 chunks, retries included (max 300)
+  retries: 4                                           # ollama/openai: retries on a dropped connection or HTTP 429/502/503/504 (a query: at most 2)
   # doc_template / query_template: optional explicit "{t}"-placeholder prompt
   # templates, overriding the per-model default asymmetric prefixing.
 
@@ -241,6 +244,9 @@ Only the keys below have a `QKB_*` environment-variable override — `chunking`,
 | `embedding.ollama_host` | `QKB_OLLAMA_HOST` |
 | `embedding.doc_template` | `QKB_EMBEDDING_DOC_TEMPLATE` |
 | `embedding.query_template` | `QKB_EMBEDDING_QUERY_TEMPLATE` |
+| `embedding.query_timeout` | `QKB_EMBEDDING_QUERY_TIMEOUT` |
+| `embedding.doc_timeout` | `QKB_EMBEDDING_DOC_TIMEOUT` |
+| `embedding.retries` | `QKB_EMBEDDING_RETRIES` |
 | `embedding.local_gguf_repo` | `QKB_LOCAL_GGUF_REPO` |
 | `embedding.local_gguf_file` | `QKB_LOCAL_GGUF_FILE` |
 | `embedding.model_cache_dir` | `QKB_MODEL_CACHE_DIR` |

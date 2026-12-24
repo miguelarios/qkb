@@ -6,12 +6,13 @@
  * (Node/undici pool connections transparently), so there's no client
  * object to construct or close.
  */
+import { type EmbedKind, type HttpOptions, postJson } from "./http.js";
 import { applyTemplate, defaultFormats, validatedTemplate } from "./templates.js";
 import type { EmbeddingProvider } from "./types.js";
 
 const BATCH = 32;
 
-export interface OllamaProviderOptions {
+export interface OllamaProviderOptions extends Partial<HttpOptions> {
   /** Explicit `{t}`-placeholder prompt templates (e.g. from
    * `embedding.doc_template`/`query_template` config). When either is
    * unset, the per-model `defaultFormats(model)` heuristic is used for
@@ -30,6 +31,7 @@ export class OllamaProvider implements EmbeddingProvider {
   private readonly _docFmt: string;
   private readonly _queryFmt: string;
   private readonly _fetch: typeof fetch;
+  private readonly _http: Partial<HttpOptions>;
 
   constructor(host: string, model: string, dimension: number, options: OllamaProviderOptions = {}) {
     this._host = host;
@@ -40,6 +42,7 @@ export class OllamaProvider implements EmbeddingProvider {
     this._queryFmt =
       validatedTemplate("query_template", options.queryTemplate ?? null) ?? defaultQueryFmt;
     this._fetch = options.fetchImpl ?? fetch;
+    this._http = options;
   }
 
   get dimension(): number {
@@ -60,28 +63,25 @@ export class OllamaProvider implements EmbeddingProvider {
     return this._queryFmt;
   }
 
-  private async embedRaw(inputs: string[]): Promise<number[][]> {
+  private async embedRaw(inputs: string[], kind: EmbedKind): Promise<number[][]> {
     const out: number[][] = [];
     for (let i = 0; i < inputs.length; i += BATCH) {
       const batch = inputs.slice(i, i + BATCH);
-      let resp: Response;
+      let data: { embeddings: number[][] };
       try {
-        resp = await this._fetch(`${this._host}/api/embed`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ model: this._model, input: batch }),
-        });
+        data = (await postJson(
+          this._fetch,
+          `${this._host}/api/embed`,
+          { "content-type": "application/json" },
+          { model: this._model, input: batch },
+          kind,
+          this._http,
+        )) as { embeddings: number[][] };
       } catch (e) {
         throw new Error(
-          `Ollama embed failed (${e}). Is Ollama running and is '${this._model}' pulled? (ollama pull ${this._model})`,
+          `Ollama embed failed (${(e as Error).message}). Is Ollama running and is '${this._model}' pulled? (ollama pull ${this._model})`,
         );
       }
-      if (!resp.ok) {
-        throw new Error(
-          `Ollama embed failed (HTTP ${resp.status}). Is Ollama running and is '${this._model}' pulled? (ollama pull ${this._model})`,
-        );
-      }
-      const data = (await resp.json()) as { embeddings: number[][] };
       for (const v of data.embeddings) {
         if (v.length !== this._dim) {
           throw new Error(
@@ -95,11 +95,14 @@ export class OllamaProvider implements EmbeddingProvider {
   }
 
   async embed(texts: string[]): Promise<number[][]> {
-    return this.embedRaw(texts.map((t) => applyTemplate(this._docFmt, t)));
+    return this.embedRaw(
+      texts.map((t) => applyTemplate(this._docFmt, t)),
+      "doc",
+    );
   }
 
   async embedQuery(query: string): Promise<number[]> {
-    const vectors = await this.embedRaw([applyTemplate(this._queryFmt, query)]);
+    const vectors = await this.embedRaw([applyTemplate(this._queryFmt, query)], "query");
     const [v] = vectors;
     if (v === undefined) {
       throw new Error("embedQuery: no vector returned");

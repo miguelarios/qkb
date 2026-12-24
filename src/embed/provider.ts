@@ -29,6 +29,13 @@ export async function getProvider(
   cfg: Config,
   opts: GetProviderOptions = {},
 ): Promise<EmbeddingProvider> {
+  const httpOptions = {
+    docTemplate: cfg.embeddingDocTemplate,
+    queryTemplate: cfg.embeddingQueryTemplate,
+    queryTimeout: cfg.embeddingQueryTimeout,
+    docTimeout: cfg.embeddingDocTimeout,
+    retries: cfg.embeddingRetries,
+  };
   switch (cfg.embeddingProvider) {
     case "fake":
       return new FakeProvider(cfg.embeddingDim);
@@ -45,17 +52,14 @@ export async function getProvider(
         },
       );
     case "ollama":
-      return new OllamaProvider(cfg.ollamaHost, cfg.embeddingModel, cfg.embeddingDim, {
-        docTemplate: cfg.embeddingDocTemplate,
-        queryTemplate: cfg.embeddingQueryTemplate,
-      });
+      return new OllamaProvider(cfg.ollamaHost, cfg.embeddingModel, cfg.embeddingDim, httpOptions);
     case "openai":
       return new OpenAIProvider(
         cfg.openaiBaseUrl ?? DEFAULT_OPENAI_BASE_URL,
         cfg.openaiApiKey,
         cfg.embeddingModel,
         cfg.embeddingDim,
-        { docTemplate: cfg.embeddingDocTemplate, queryTemplate: cfg.embeddingQueryTemplate },
+        httpOptions,
       );
     default:
       throw new Error(`unknown embedding provider: ${JSON.stringify(cfg.embeddingProvider)}`);

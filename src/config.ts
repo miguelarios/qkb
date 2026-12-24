@@ -4,6 +4,7 @@ import { basename, extname, join } from "node:path";
 // Default import: js-yaml v3 is CJS — see the note in src/ingest/parser.ts.
 import yaml from "js-yaml";
 import { parse as parseToml } from "smol-toml";
+import { HTTP_DEFAULTS, MAX_TIMEOUT_SECONDS } from "./embed/http.js";
 
 export interface Config {
   vaultPath: string;
@@ -15,6 +16,13 @@ export interface Config {
   ollamaHost: string;
   embeddingDocTemplate: string | null;
   embeddingQueryTemplate: string | null;
+  /** Seconds one query embedding may take, retries included (`ollama` and
+   * `openai` providers only, like the two below). */
+  embeddingQueryTimeout: number;
+  /** Seconds one batch of documents may take, retries included. */
+  embeddingDocTimeout: number;
+  /** Retries after a dropped connection, 429, 502, 503 or 504. */
+  embeddingRetries: number;
   localGgufRepo: string;
   localGgufFile: string;
   modelCacheDir: string;
@@ -217,6 +225,24 @@ function num(v: unknown, where: string): number {
   return n;
 }
 
+function timeoutSeconds(v: unknown, where: string): number {
+  const n = num(v, where);
+  if (n <= 0 || n > MAX_TIMEOUT_SECONDS) {
+    throw new Error(
+      `config: ${where} must be more than 0 and at most ${MAX_TIMEOUT_SECONDS} seconds; got ${n}`,
+    );
+  }
+  return n;
+}
+
+function retryCount(v: unknown, where: string): number {
+  const n = num(v, where);
+  if (!Number.isInteger(n) || n < 0 || n > 10) {
+    throw new Error(`config: ${where} must be a whole number from 0 to 10; got ${n}`);
+  }
+  return n;
+}
+
 // (section, key, Config property, caster)
 type FileEntry = [string, string, keyof Config, (val: unknown, where: string) => unknown];
 
@@ -230,6 +256,9 @@ const FILE_MAP: FileEntry[] = [
   ["embedding", "ollama_host", "ollamaHost", str],
   ["embedding", "doc_template", "embeddingDocTemplate", optStr],
   ["embedding", "query_template", "embeddingQueryTemplate", optStr],
+  ["embedding", "query_timeout", "embeddingQueryTimeout", timeoutSeconds],
+  ["embedding", "doc_timeout", "embeddingDocTimeout", timeoutSeconds],
+  ["embedding", "retries", "embeddingRetries", retryCount],
   ["embedding", "local_gguf_repo", "localGgufRepo", str],
   ["embedding", "local_gguf_file", "localGgufFile", str],
   ["embedding", "model_cache_dir", "modelCacheDir", str],
@@ -331,7 +360,7 @@ function toList(v: unknown, where = "list"): string[] {
 }
 
 // QKB_<NAME> env var -> Config property
-type EnvEntry = [string, keyof Config, (val: string) => unknown];
+type EnvEntry = [string, keyof Config, (val: string, where: string) => unknown];
 
 const ENV_MAP: EnvEntry[] = [
   ["QKB_VAULT_PATH", "vaultPath", (v) => String(v)],
@@ -343,6 +372,9 @@ const ENV_MAP: EnvEntry[] = [
   ["QKB_OLLAMA_HOST", "ollamaHost", (v) => String(v)],
   ["QKB_EMBEDDING_DOC_TEMPLATE", "embeddingDocTemplate", (v) => (v ? String(v) : null)],
   ["QKB_EMBEDDING_QUERY_TEMPLATE", "embeddingQueryTemplate", (v) => (v ? String(v) : null)],
+  ["QKB_EMBEDDING_QUERY_TIMEOUT", "embeddingQueryTimeout", timeoutSeconds],
+  ["QKB_EMBEDDING_DOC_TIMEOUT", "embeddingDocTimeout", timeoutSeconds],
+  ["QKB_EMBEDDING_RETRIES", "embeddingRetries", retryCount],
   ["QKB_LOCAL_GGUF_REPO", "localGgufRepo", (v) => String(v)],
   ["QKB_LOCAL_GGUF_FILE", "localGgufFile", (v) => String(v)],
   ["QKB_MODEL_CACHE_DIR", "modelCacheDir", (v) => String(v)],
@@ -380,6 +412,9 @@ export function loadConfig(
     ollamaHost: "http://localhost:11434",
     embeddingDocTemplate: null,
     embeddingQueryTemplate: null,
+    embeddingQueryTimeout: HTTP_DEFAULTS.queryTimeout,
+    embeddingDocTimeout: HTTP_DEFAULTS.docTimeout,
+    embeddingRetries: HTTP_DEFAULTS.retries,
     localGgufRepo: "ggml-org/embeddinggemma-300M-GGUF",
     localGgufFile: "embeddinggemma-300M-Q8_0.gguf",
     modelCacheDir: join(homedir(), ".cache/qkb/models"),
@@ -496,7 +531,7 @@ export function loadConfig(
   // Apply env variable overrides
   for (const [envVar, attr, caster] of ENV_MAP) {
     if (envVar in env) {
-      const value = caster(env[envVar] as string);
+      const value = caster(env[envVar] as string, envVar);
       cfg[attr] = value as never;
     }
   }

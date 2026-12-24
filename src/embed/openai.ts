@@ -8,12 +8,13 @@
  * API key comes from `QKB_OPENAI_API_KEY` (never written to the config
  * file — see src/config.ts) and is sent as `Authorization: Bearer`.
  */
+import { type EmbedKind, type HttpOptions, postJson } from "./http.js";
 import { applyTemplate, defaultFormats, validatedTemplate } from "./templates.js";
 import type { EmbeddingProvider } from "./types.js";
 
 const BATCH = 32;
 
-export interface OpenAIProviderOptions {
+export interface OpenAIProviderOptions extends Partial<HttpOptions> {
   docTemplate?: string | null;
   queryTemplate?: string | null;
   /** Injectable for tests. */
@@ -32,6 +33,7 @@ export class OpenAIProvider implements EmbeddingProvider {
   private readonly _docFmt: string;
   private readonly _queryFmt: string;
   private readonly _fetch: typeof fetch;
+  private readonly _http: Partial<HttpOptions>;
 
   constructor(
     baseUrl: string,
@@ -49,6 +51,7 @@ export class OpenAIProvider implements EmbeddingProvider {
     this._queryFmt =
       validatedTemplate("query_template", options.queryTemplate ?? null) ?? defaultQueryFmt;
     this._fetch = options.fetchImpl ?? fetch;
+    this._http = options;
   }
 
   get dimension(): number {
@@ -67,7 +70,7 @@ export class OpenAIProvider implements EmbeddingProvider {
     return this._queryFmt;
   }
 
-  private async embedRaw(inputs: string[]): Promise<number[][]> {
+  private async embedRaw(inputs: string[], kind: EmbedKind): Promise<number[][]> {
     const out: number[][] = [];
     for (let i = 0; i < inputs.length; i += BATCH) {
       const batch = inputs.slice(i, i + BATCH);
@@ -75,24 +78,21 @@ export class OpenAIProvider implements EmbeddingProvider {
       if (this._apiKey) {
         headers.authorization = `Bearer ${this._apiKey}`;
       }
-      let resp: Response;
+      let data: EmbeddingsResponse;
       try {
-        resp = await this._fetch(`${this._baseUrl}/v1/embeddings`, {
-          method: "POST",
+        data = (await postJson(
+          this._fetch,
+          `${this._baseUrl}/v1/embeddings`,
           headers,
-          body: JSON.stringify({ model: this._model, input: batch }),
-        });
+          { model: this._model, input: batch },
+          kind,
+          this._http,
+        )) as EmbeddingsResponse;
       } catch (e) {
         throw new Error(
-          `OpenAI embed failed (${e}). Check QKB_OPENAI_API_KEY and that '${this._model}' is available at ${this._baseUrl}.`,
+          `OpenAI embed failed (${(e as Error).message}). Check QKB_OPENAI_API_KEY and that '${this._model}' is available at ${this._baseUrl}.`,
         );
       }
-      if (!resp.ok) {
-        throw new Error(
-          `OpenAI embed failed (HTTP ${resp.status}). Check QKB_OPENAI_API_KEY and that '${this._model}' is available at ${this._baseUrl}.`,
-        );
-      }
-      const data = (await resp.json()) as EmbeddingsResponse;
       const vectors = [...data.data].sort((a, b) => a.index - b.index).map((d) => d.embedding);
       for (const v of vectors) {
         if (v.length !== this._dim) {
@@ -107,11 +107,14 @@ export class OpenAIProvider implements EmbeddingProvider {
   }
 
   async embed(texts: string[]): Promise<number[][]> {
-    return this.embedRaw(texts.map((t) => applyTemplate(this._docFmt, t)));
+    return this.embedRaw(
+      texts.map((t) => applyTemplate(this._docFmt, t)),
+      "doc",
+    );
   }
 
   async embedQuery(query: string): Promise<number[]> {
-    const vectors = await this.embedRaw([applyTemplate(this._queryFmt, query)]);
+    const vectors = await this.embedRaw([applyTemplate(this._queryFmt, query)], "query");
     const [v] = vectors;
     if (v === undefined) {
       throw new Error("embedQuery: no vector returned");

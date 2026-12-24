@@ -584,4 +584,41 @@ vaults:
       expect(loadConfig(join(testDir, "config.yaml"), {}).vaultName).toBe("Notes");
     });
   });
+
+  describe("embedding time limits and retries", () => {
+    const load = (yaml: string, env: Record<string, string> = {}) => {
+      const p = join(testDir, "limits.yaml");
+      writeFileSync(p, yaml);
+      return loadConfig(p, env);
+    };
+
+    it("defaults to 120 s per query, 300 s per batch and 4 retries", () => {
+      const cfg = load("");
+      expect(cfg.embeddingQueryTimeout).toBe(120);
+      expect(cfg.embeddingDocTimeout).toBe(300);
+      expect(cfg.embeddingRetries).toBe(4);
+    });
+
+    it("reads the config file, and env wins", () => {
+      const yaml = "embedding:\n  query_timeout: 15\n  doc_timeout: 90\n  retries: 0\n";
+      const cfg = load(yaml, { QKB_EMBEDDING_DOC_TIMEOUT: "45.5" });
+      expect(cfg.embeddingQueryTimeout).toBe(15);
+      expect(cfg.embeddingDocTimeout).toBe(45.5);
+      expect(cfg.embeddingRetries).toBe(0);
+    });
+
+    it.each([
+      ["query_timeout", "0"],
+      ["query_timeout", "-5"],
+      ["doc_timeout", "301"],
+      ["doc_timeout", "5m"],
+      ["retries", "-1"],
+      ["retries", "1.5"],
+      ["retries", "11"],
+    ])("refuses %s: %s, from the file and from env, naming the setting", (key, value) => {
+      expect(() => load(`embedding:\n  ${key}: ${value}\n`)).toThrow(`embedding.${key} must be`);
+      const envVar = `QKB_EMBEDDING_${key.toUpperCase()}`;
+      expect(() => load("", { [envVar]: value })).toThrow(`${envVar} must be`);
+    });
+  });
 });
