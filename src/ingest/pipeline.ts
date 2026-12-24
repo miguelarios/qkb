@@ -24,24 +24,28 @@
  * committed, and a re-run resumes from `pendingChunks()` rather than
  * restarting.
  *
- * Cooperative cancellation (`options.signal`): both loops below are, in
- * practice, fully synchronous per-iteration work (structural ingest never
- * awaits at all; the fake provider's `embed()` resolves without a real
- * event-loop yield either) — so with no `signal` passed, Node never returns
- * control to the event loop until the whole loop finishes, and an external
- * SIGINT-style interruption request would silently never be observed until
- * then. When a caller passes `signal`, each iteration `await`s a real
- * macrotask yield (`setImmediate` from `node:timers/promises` — scheduled in
- * the "check" phase, after the "poll" phase where Node processes pending
- * signal callbacks) before checking `signal.aborted`, giving a caller's own
- * `SIGINT` handler (which calls `AbortController.abort()`) an actual chance
- * to run between iterations. On abort, `ingestVault` stops before touching
- * another file and returns immediately — skipping the deletion sweep and the
- * final embedding-config commit entirely, mirroring how Python's
- * `KeyboardInterrupt` propagates out of `ingest_vault` mid-loop in
- * `pipeline.py` (nothing after the `for` loop ever runs); `embedPending`
- * stops before starting another batch (already-written batches stay
- * committed per its normal resumability contract above).
+ * Yielding: the structural ingest never truly awaits anything (nor does the
+ * fake provider's `embed()`), so on its own it would hold the event loop for
+ * the whole pass — 90 s for a first index of 10,000 notes — and an MCP server
+ * running it from the watch loop could not answer a request until it ended.
+ * `ingestVault` therefore gives the loop a real macrotask turn (`setImmediate`
+ * from `node:timers/promises`, which lets pending I/O, timers and signal
+ * callbacks run) whenever it has worked for `YIELD_AFTER_MS`, between notes
+ * and between deletions. Every write is its own synchronous transaction, so
+ * none is ever open across a yield. One note is never split: a huge one still
+ * holds the loop until it is stored.
+ *
+ * Cooperative cancellation (`options.signal`): those turns also let a caller's
+ * own `SIGINT` handler (which calls `AbortController.abort()`) run;
+ * `signal.aborted` is checked before every file. On abort, `ingestVault`
+ * stops before touching another file and returns immediately — skipping the
+ * deletion sweep and the final embedding-config commit entirely, mirroring
+ * how Python's `KeyboardInterrupt` propagates out of `ingest_vault` mid-loop
+ * in `pipeline.py` (nothing after the `for` loop ever runs). An abort during
+ * the sweep stops it before the next deletion; the next pass finishes it.
+ * `embedPending` yields and checks before every batch when it has a `signal`
+ * (already-written batches stay committed per its normal resumability
+ * contract above).
  */
 
 import { readdirSync } from "node:fs";
@@ -75,9 +79,9 @@ export interface IngestOptions {
    * Reasons: `no id`, `no date`, `duplicate id (also …)`, `parse error: …`.
    * A true opt-out (parseNote returns null) is silently ignored, NOT reported. */
   onSkip?: (path: string, reason: string) => void;
-  /** Cooperative cancellation — see the module docstring. Checked (with a
-   * yield first) once per file; when aborted, the loop stops before the next
-   * file and the deletion sweep / embedding-config commit are skipped. */
+  /** Cooperative cancellation — see the module docstring. Checked once per
+   * file; when aborted, the loop stops before the next file and the deletion
+   * sweep / embedding-config commit are skipped. */
   signal?: AbortSignal;
   /** `qkb ingest --import-from` (#60): other qkb databases to copy vectors
    * from instead of embedding. Inline-embed path: each chunk found there is
@@ -101,6 +105,23 @@ export interface EmbedOptions {
    * yield first) once per batch; when aborted, the loop stops before the
    * next batch. Already-written batches stay committed. */
   signal?: AbortSignal;
+}
+
+/** How long `ingestVault` works before letting the event loop turn. */
+const YIELD_AFTER_MS = 5;
+
+/** Returns a function to await between units of work: it yields a real
+ * macrotask once `YIELD_AFTER_MS` has passed since the last yield (or since
+ * the pacer was made), and resolves true when `signal` is aborted. */
+function makePacer(signal?: AbortSignal): () => Promise<boolean> {
+  let last = performance.now();
+  return async () => {
+    if (performance.now() - last >= YIELD_AFTER_MS) {
+      await setImmediateAsync();
+      last = performance.now();
+    }
+    return signal?.aborted ?? false;
+  };
 }
 
 /** Recursively collect every `*.md` file under `dir` (absolute paths). */
@@ -162,6 +183,7 @@ export async function ingestVault(
 ): Promise<IngestStats> {
   const { provider = null, full = false, onProgress, onSkip, signal, importFrom = null } = options;
   const storage = new Storage(conn, cfg.vaultName);
+  const pace = makePacer(signal);
   let rebuilt = false;
 
   if (importFrom !== null) {
@@ -314,15 +336,9 @@ export async function ingestVault(
   const total = work.length;
   let aborted = false;
   for (let i = 0; i < work.length; i++) {
-    if (signal) {
-      // Real macrotask yield (only paid when a caller opted in — see module
-      // docstring) so a pending SIGINT-triggered `abort()` actually gets a
-      // chance to run before we touch another file.
-      await setImmediateAsync();
-      if (signal.aborted) {
-        aborted = true;
-        break;
-      }
+    if (await pace()) {
+      aborted = true;
+      break;
     }
     const [run, path] = work[i] as [VaultRun, string];
     const { indexedPaths, parseFailedIds, parseFailedPaths } = run;
@@ -464,6 +480,10 @@ export async function ingestVault(
   // failures.
   for (const gone of previouslyIndexed) {
     if (seen.has(gone)) continue;
+    // One deletion takes ~20 ms at 10,000 notes, so a sweep of many must
+    // yield too. Stopping here is safe: every file was already walked, and
+    // what is left is still indexed for the next pass to find.
+    if (await pace()) return stats;
     if (parseFailedIds.has(gone) || unresolvedFailures) {
       if (full && rebuilt) {
         // A --full that WIPED the vector table left this protected doc with

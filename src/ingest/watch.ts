@@ -26,14 +26,17 @@ export interface ReindexResult {
 }
 
 /** One incremental pass: structural ingest, then embed whatever is pending.
- * With `provider` null only the keyword index is refreshed. */
+ * With `provider` null only the keyword index is refreshed. An aborted
+ * `signal` ends the pass early; the next one picks up what is left. */
 export async function reindexOnce(
   conn: Database.Database,
   cfg: Config,
   provider: EmbeddingProvider | null,
+  signal?: AbortSignal,
 ): Promise<ReindexResult> {
-  const stats = await ingestVault(conn, cfg);
-  const embedded = provider !== null ? await embedPending(conn, cfg, provider) : 0;
+  const stats = await ingestVault(conn, cfg, { signal });
+  const embedded =
+    provider !== null && !signal?.aborted ? await embedPending(conn, cfg, provider, { signal }) : 0;
   return { stats, embedded };
 }
 
@@ -50,7 +53,8 @@ export interface Watcher {
   /** Run a pass now (or join the one in flight) and resolve with its result;
    * resolves null if that pass failed. */
   runNow(): Promise<ReindexResult | null>;
-  /** Stop scheduling passes and wait for an in-flight one to finish. */
+  /** Stop scheduling passes, cut an in-flight one short (after its current
+   * note or embedding batch) and wait for it to end. */
   stop(): Promise<void>;
 }
 
@@ -61,12 +65,12 @@ export function startWatch(
   options: WatchOptions,
 ): Watcher {
   const { intervalSec, runOnStart = true, onRun, onError } = options;
-  let stopped = false;
+  const abort = new AbortController();
   let timer: NodeJS.Timeout | null = null;
   let inFlight: Promise<ReindexResult | null> | null = null;
 
   const schedule = (): void => {
-    if (stopped) return;
+    if (abort.signal.aborted) return;
     timer = setTimeout(() => {
       timer = null;
       void runNow();
@@ -83,7 +87,7 @@ export function startWatch(
     }
     inFlight = (async () => {
       try {
-        const result = await reindexOnce(conn, cfg, provider);
+        const result = await reindexOnce(conn, cfg, provider, abort.signal);
         onRun?.(result);
         return result;
       } catch (e) {
@@ -106,7 +110,7 @@ export function startWatch(
   return {
     runNow,
     async stop() {
-      stopped = true;
+      abort.abort();
       if (timer) {
         clearTimeout(timer);
         timer = null;
