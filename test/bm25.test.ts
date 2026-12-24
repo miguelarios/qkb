@@ -1,11 +1,14 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_FTS_WEIGHTS } from "../src/config.js";
 import { connect } from "../src/db/schema.js";
 import { contentHash, Storage } from "../src/db/storage.js";
 import { FakeProvider } from "../src/embed/fake.js";
 import { chunkText } from "../src/ingest/chunker.js";
-import { sanitizeQuery, searchBm25 } from "../src/search/bm25.js";
+import { firstMatchLine, LARGE_BODY_CHARS, sanitizeQuery, searchBm25 } from "../src/search/bm25.js";
 import { Filters } from "../src/search/filters.js";
 import type { ParsedNote } from "../src/types.js";
 import { type NoteOverrides, withProps } from "./helpers/note.js";
@@ -201,6 +204,138 @@ describe("search/bm25", () => {
       }
       const results = searchBm25(conn, "traefik", new Filters(), 3, W);
       expect(results).toHaveLength(3);
+    });
+
+    describe("snippets", () => {
+      const add = (id: string, title: string, body: string) =>
+        ingestOne(conn, provider, makeNote({ id, title, body, filePath: `${id}.md` }));
+      const snippets = (query: string, limit = 10) =>
+        new Map(searchBm25(conn, query, new Filters(), limit, W).map(([id, , s]) => [id, s]));
+      /** What FTS5's snippet() gives for one note, asked for on its own. */
+      const native = (query: string, id: string) =>
+        conn
+          .prepare(
+            `SELECT snippet(documents_fts, 6, '\u0001', '\u0002', '…', 12)
+             FROM documents_fts WHERE documents_fts MATCH ? AND doc_id = ?`,
+          )
+          .pluck()
+          .get(sanitizeQuery(query), id);
+      const filler = (chars: number) =>
+        "Plain words about nothing much.\n".repeat(Math.ceil(chars / 32));
+
+      it("ranks before building snippets, not in one query", async () => {
+        await seed(conn, provider);
+        const prepare = vi.spyOn(conn, "prepare");
+        searchBm25(conn, "traefik", new Filters(), 1, W);
+        const ranked = prepare.mock.calls.map(([sql]) => sql).filter((s) => s.includes("bm25("));
+        expect(ranked).toHaveLength(1);
+        expect(ranked[0]).not.toContain("snippet(");
+      });
+
+      it("gives each note its own snippet", async () => {
+        await add("n1", "One", "The alpha proxy is first.");
+        await add("n2", "Two", "The beta proxy is second.");
+        await add("n3", "Three", "The gamma proxy is third.");
+        const got = snippets("proxy");
+        expect(got.get("n1")).toBe("The alpha \u0001proxy\u0002 is first.");
+        expect(got.get("n2")).toBe("The beta \u0001proxy\u0002 is second.");
+        expect(got.get("n3")).toBe("The gamma \u0001proxy\u0002 is third.");
+      });
+
+      it("matches FTS5's snippet() up to the large-note limit", async () => {
+        const body = `${filler(LARGE_BODY_CHARS)}`.slice(0, LARGE_BODY_CHARS - 40);
+        await add("n1", "One", `${body}\nthe proxy and foo_bar`);
+        for (const q of ["proxy", "foo_bar proxy", "words"]) {
+          expect(snippets(q).get("n1")).toBe(native(q, "n1"));
+        }
+      });
+
+      it("never runs snippet() over a large body that has hits", async () => {
+        await add("n1", "One", `${filler(LARGE_BODY_CHARS)}the proxy`);
+        const prepare = vi.spyOn(conn, "prepare");
+        expect(snippets("proxy").get("n1")).toContain("\u0001proxy\u0002");
+        const sql = prepare.mock.calls.map(([q]) => q).filter((q) => q.includes("snippet("));
+        expect(sql).toHaveLength(1);
+        expect(sql[0]).toContain(`iif(length(body) > ${LARGE_BODY_CHARS}, body, snippet(`);
+      });
+
+      it("marks real hits in a large note, wherever they are", async () => {
+        const text = filler(LARGE_BODY_CHARS);
+        const lines = {
+          stem: "She was running\nto the station",
+          phrase: "set foo_bar here",
+          accent: "au café du coin",
+          cjk: "会议记录。服务器备份",
+          emoji: "🎉 party 🎉 time",
+        };
+        await add("n1", "One", `${text}${Object.values(lines).join(`\n${text}`)}\n${text}`);
+        const marked = (q: string) => snippets(q).get("n1") ?? "";
+        expect(marked("runs")).toContain("\u0001running\u0002");
+        expect(firstMatchLine(marked("runs"))).toContain("She was running");
+        expect(marked("foo_bar")).toContain("set \u0001foo_bar\u0002 here");
+        expect(marked("CAFE")).toContain("\u0001café\u0002");
+        expect(marked("服务器备份")).toContain("\u0001服务器备份\u0002");
+        expect(marked("party")).toContain("🎉 \u0001party\u0002 🎉");
+        for (const q of ["runs", "foo_bar", "party"]) {
+          expect(marked(q)).toMatch(/^….*…$/s); // cut on both sides
+        }
+      });
+
+      it("finds a hit at any offset around a cut in a large note", async () => {
+        const text = filler(LARGE_BODY_CHARS);
+        for (let pad = 0; pad < 2400; pad += 97) {
+          const id = `pad${pad}`;
+          await add(id, id, `${"x ".repeat(pad / 2)}\nfoo_bar${pad} end\n${text}`);
+          expect(snippets(`foo_bar${pad}`).get(id)).toContain(`\u0001foo_bar${pad}\u0002 end`);
+        }
+      });
+
+      it("prefers the part of a large note with the most query words", async () => {
+        const text = filler(LARGE_BODY_CHARS);
+        await add("n1", "One", `proxy\n${text}backup of the proxy server\n${text}server`);
+        expect(snippets("proxy backup server").get("n1")).toContain(
+          "\u0001backup\u0002 of the \u0001proxy\u0002 \u0001server\u0002",
+        );
+      });
+
+      it("opens with the first words when a large note matches only by title", async () => {
+        await add("n1", "Traefik", filler(2 * LARGE_BODY_CHARS));
+        expect(snippets("traefik").get("n1")).toBe(native("traefik", "n1"));
+      });
+
+      it("reads snippets from the index state it ranked", async () => {
+        const dir = mkdtempSync(join(tmpdir(), "qkb-bm25-"));
+        const reader = connect(join(dir, "index.db"), DIM);
+        const writer = connect(join(dir, "index.db"), DIM);
+        try {
+          await ingestOne(reader, provider, makeNote({ id: ID_A, body: "The proxy." }));
+          const prepare = reader.prepare.bind(reader);
+          vi.spyOn(reader, "prepare").mockImplementation((sql: string) => {
+            // The first statement after ranking: the note goes away under it.
+            if (sql.includes("snippet(")) writer.exec("DELETE FROM documents_fts");
+            return prepare(sql);
+          });
+          const got = searchBm25(reader, "proxy", new Filters(), 10, W);
+          expect(got.map((r) => r[2])).toEqual(["The \u0001proxy\u0002."]);
+          expect(writer.prepare("SELECT count(*) FROM documents_fts").pluck().get()).toBe(0);
+        } finally {
+          reader.close();
+          writer.close();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
+
+      it("works on a read-only connection and leaves no tables behind", async () => {
+        await add("n1", "One", `${filler(LARGE_BODY_CHARS)}the proxy`);
+        const tables = () =>
+          conn
+            .prepare("SELECT name FROM sqlite_master UNION ALL SELECT name FROM sqlite_temp_master")
+            .all();
+        const before = tables();
+        conn.pragma("query_only = ON");
+        expect(snippets("proxy").get("n1")).toContain("\u0001proxy\u0002");
+        expect(tables()).toEqual(before);
+      });
     });
   });
 });

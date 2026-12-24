@@ -4,9 +4,10 @@
  * Task 13's RRF fusion, so this must be a port, not a reinterpretation.
  */
 
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
 import { DEFAULT_FTS_WEIGHTS } from "../config.js";
-import { FTS_COLUMNS } from "../db/schema.js";
+import { nativeBinding } from "../db/native.js";
+import { FTS_COLUMNS, FTS_TOKENIZER } from "../db/schema.js";
 import { buildFilterClause, type Filters } from "./filters.js";
 
 // Matches Python's `re.findall(r"\w+", query, flags=re.UNICODE)` — `re.UNICODE`
@@ -143,6 +144,92 @@ export function sanitizeQuery(query: string): string {
     .join(" ");
 }
 
+/** Index of the body column, for snippet(). */
+const BODY_COLUMN = FTS_COLUMNS.indexOf("body");
+
+/** `snippet()` call for one column. The markers are inlined as literal SQL
+ * text (not bound params) — the internal control-char ones (see
+ * MATCH_START/MATCH_END's comment above), not the public `[`/`]`. */
+function snippetSql(table: string, column: number): string {
+  return `snippet(${table}, ${column}, '${MATCH_START}', '${MATCH_END}', '…', 12)`;
+}
+
+/** Bodies longer than this many characters get their snippet from
+ * `largeSnippet`: the cost of FTS5's own `snippet()` grows with the square of
+ * the hits in a note (about 15 ms at this size, 4 s at 1 MB, 16 s at 2 MB). */
+export const LARGE_BODY_CHARS = 64 * 1024;
+
+const PIECE_CHARS = 2000;
+/** Shared by neighbouring pieces, so a hit near a cut keeps its context. */
+const PIECE_OVERLAP = 200;
+/** A character no FTS5 token contains, where a body can be cut: ASCII other
+ * than letters and digits, or CJK space/comma/full stop. */
+const PIECE_BREAK = /[^A-Za-z0-9\u0080-\uffff]|[\u3000-\u3002]/g;
+
+function* pieces(body: string): Generator<string> {
+  const cutAfter = (from: number): number => {
+    PIECE_BREAK.lastIndex = from;
+    const m = PIECE_BREAK.exec(body);
+    return m ? m.index + 1 : body.length;
+  };
+  for (let start = 0; ; ) {
+    const end = cutAfter(start + PIECE_CHARS);
+    yield body.slice(start, end);
+    if (end === body.length) return;
+    start = cutAfter(end - PIECE_OVERLAP);
+  }
+}
+
+/** How many different words `snippet` marks. */
+function distinctMarks(snippet: string): number {
+  const marked = snippet.split(MATCH_START).slice(1);
+  return new Set(marked.map((s) => s.slice(0, s.indexOf(MATCH_END)).toLowerCase())).size;
+}
+
+/**
+ * Snippet for a large body in time linear in its length: index it piece by
+ * piece in a throwaway in-memory FTS5 table, let `snippet()` pick the best
+ * window of each piece, and keep the one marking the most different words
+ * (the first on a tie). FTS5 still does all tokenizing and marking, so every
+ * mark is a real hit, but the window may differ from the one `snippet()` would
+ * pick over the whole body. `null` when no piece has a hit.
+ */
+function largeSnippet(body: string, match: string): string | null {
+  const db = new Database(":memory:", { nativeBinding: nativeBinding() });
+  try {
+    db.exec(`CREATE VIRTUAL TABLE pieces USING fts5(body, tokenize='${FTS_TOKENIZER}')`);
+    const insert = db.prepare("INSERT INTO pieces (body) VALUES (?)");
+    const count = db.transaction(() => {
+      let n = 0;
+      for (const piece of pieces(body)) {
+        insert.run(piece);
+        n++;
+      }
+      return n;
+    })();
+    // A query word may only be in the note's title or fields, hence OR.
+    const rows = db
+      .prepare(
+        `SELECT rowid AS piece, ${snippetSql("pieces", 0)} AS snip
+         FROM pieces WHERE pieces MATCH ? ORDER BY rowid`,
+      )
+      .all(match.replaceAll('" "', '" OR "')) as { piece: number; snip: string }[];
+    let best: { piece: number; snip: string } | null = null;
+    let most = 0;
+    for (const row of rows) {
+      const n = distinctMarks(row.snip);
+      if (n > most) [best, most] = [row, n];
+    }
+    if (best === null) return null;
+    // At a cut, the note goes on although the piece doesn't.
+    const head = best.piece > 1 && !best.snip.startsWith("…") ? "…" : "";
+    const tail = best.piece < count && !best.snip.endsWith("…") ? "…" : "";
+    return head + best.snip + tail;
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Document-level BM25 search over `documents_fts`.
  *
@@ -158,11 +245,11 @@ export function sanitizeQuery(query: string): string {
  * An empty/all-punctuation `query` sanitizes to `""`, which FTS5 MATCH can't
  * search — returns `[]` in that case without touching the database.
  *
+ * Rows are ranked first and snippets built only for the ones returned: a
+ * `snippet()` in the ranked query would run for every matching note.
+ *
  * Ported from `bm25.py`'s `search_bm25`.
  */
-/** Index of the body column, for snippet(). */
-const BODY_COLUMN = FTS_COLUMNS.indexOf("body");
-
 export function searchBm25(
   conn: Database.Database,
   query: string,
@@ -180,24 +267,44 @@ export function searchBm25(
   const w = [...FTS_COLUMNS.map((c) => weights[c] ?? DEFAULT_FTS_WEIGHTS[c] ?? 1.0), 0.0];
   // NOTE: no table alias on documents_fts — FTS5 MATCH needs the real table
   // name. Weights are inlined (not bound) — SQLite's bm25() requires literal
-  // numeric arguments. snippet()'s start/end markers are also inlined as
-  // literal SQL string text (not bound params) — same as the weights — using
-  // the internal control-char markers (see MATCH_START/MATCH_END's comment
-  // above), not the public `[`/`]`.
-  const sql = `
-    SELECT documents_fts.doc_id AS doc_id,
-           -bm25(documents_fts, ${w.map(formatSqlFloat).join(",")}) AS score,
-           snippet(documents_fts, ${BODY_COLUMN}, '${MATCH_START}', '${MATCH_END}', '…', 12) AS snip
+  // numeric arguments.
+  const rankSql = `
+    SELECT documents_fts.rowid AS fts_rowid,
+           documents_fts.doc_id AS doc_id,
+           -bm25(documents_fts, ${w.map(formatSqlFloat).join(",")}) AS score
     FROM documents_fts
     JOIN documents d ON d.id = documents_fts.doc_id
     WHERE documents_fts MATCH ? AND ${clause}
     ORDER BY score DESC
     LIMIT ?
   `;
-  const rows = conn.prepare(sql).all(match, ...params, limit) as {
-    doc_id: string;
-    score: number;
-    snip: string;
-  }[];
-  return rows.map((r) => [r.doc_id, r.score, r.snip]);
+  const snippetOf = snippetSql("documents_fts", BODY_COLUMN);
+  const from = "FROM documents_fts WHERE documents_fts MATCH ? AND rowid = ?";
+  // One read transaction, so a write from another connection can't remove or
+  // replace a ranked note before its snippet is read.
+  return conn.transaction(() => {
+    const rows = conn.prepare(rankSql).all(match, ...params, limit) as {
+      fts_rowid: number;
+      doc_id: string;
+      score: number;
+    }[];
+    const bodyOrSnippet = conn.prepare(
+      `SELECT length(body) > ${LARGE_BODY_CHARS} AS large,
+              iif(length(body) > ${LARGE_BODY_CHARS}, body, ${snippetOf}) AS text ${from}`,
+    );
+    // Only for a large body without a hit (a title match, say), where it is cheap.
+    const nativeSnippet = (rowid: bigint) =>
+      conn.prepare(`SELECT ${snippetOf} ${from}`).pluck().get(match, rowid) as string;
+    return rows.map((r): [string, number, string] => {
+      // BigInt: FTS5 ignores `rowid = ?` when a plain number (bound as REAL)
+      // is given, and returns the first matching note instead.
+      const rowid = BigInt(r.fts_rowid);
+      const { large, text } = bodyOrSnippet.get(match, rowid) as { large: number; text: string };
+      return [
+        r.doc_id,
+        r.score,
+        large ? (largeSnippet(text, match) ?? nativeSnippet(rowid)) : text,
+      ];
+    });
+  })();
 }
