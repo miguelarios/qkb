@@ -13,16 +13,26 @@
  *
  * The embedding provider and SQLite connection are built ONCE here and
  * shared by every tool call (mirrors Python's finding-9 fix: no fresh
- * OllamaProvider/httpx.Client or full-DDL SQLite re-open per call). Unlike
- * Python's FastMCP, which forces every tool body to stay a synchronous
- * function so calls can never interleave against the shared conn/provider,
- * this SDK's tool callbacks are async — an `await` inside one call can yield
- * to the event loop before a concurrent call's own `await` resumes, so two
- * tool bodies COULD interleave statements against `conn`/`provider` without
- * an explicit guard. `withLock` below is a tiny promise-chain mutex that
- * serializes every tool body's conn/provider-touching region, restoring the
- * same "one call's DB work completes before the next starts" guarantee
- * Python gets for free from staying synchronous.
+ * OllamaProvider/httpx.Client or full-DDL SQLite re-open per call). Tool
+ * calls run concurrently, so a slow model call holds up only the calls that
+ * need the same model:
+ *
+ *  - Models: each one (embedder, reranker, expander) has its own lock, taken
+ *    per model call, because a local model context (node-llama-cpp) must not
+ *    be driven by two calls at once.
+ *  - SQLite: needs no lock. better-sqlite3 is synchronous, so only an `await`
+ *    lets another call run, and a search awaits only on models. Nothing on
+ *    the shared connection spans those awaits: tools open no transaction or
+ *    temp table, write nothing, and read every statement to its end
+ *    (`.get`/`.all`, never `.iterate`). What a search carries across an
+ *    `await` is its own local rows. KEEP IT THAT WAY: a tool that opened a
+ *    transaction around an `await` would need a lock again.
+ *  - Index changes: the stages of one search may see different commits (the
+ *    watch loop, or a `qkb` command, writes through its own connection).
+ *    `hydrate` skips notes deleted meanwhile, and `executeSearch` checks for
+ *    a full rebuild both before and after retrieval.
+ *
+ * Shutdown waits for the calls in flight (`closeWhenIdle`).
  */
 import { type CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport, serveStdio } from "@modelcontextprotocol/server/stdio";
@@ -59,8 +69,7 @@ function jsonResult(payload: unknown): CallToolResult {
 
 type Lock = <T>(fn: () => T | Promise<T>) => Promise<T>;
 
-/** Tiny promise-chain mutex — see module docstring for why the async tool
- * bodies below need this where Python's synchronous ones didn't. */
+/** Tiny promise-chain mutex: one per model (see the module docstring). */
 export function makeLock(): Lock {
   let tail: Promise<unknown> = Promise.resolve();
   return function withLock<T>(fn: () => T | Promise<T>): Promise<T> {
@@ -92,9 +101,29 @@ export function serializeProvider(provider: EmbeddingProvider): EmbeddingProvide
   };
 }
 
+/** Wrap a reranker so its calls run one at a time, like `serializeProvider`. */
+function serializeReranker(reranker: Reranker): Reranker {
+  const lock = makeLock();
+  return {
+    modelName: reranker.modelName,
+    rank: (query, docs) => lock(() => reranker.rank(query, docs)),
+    close: async () => reranker.close?.(),
+  };
+}
+
+/** Wrap an expander so its calls run one at a time, like `serializeProvider`. */
+function serializeExpander(expander: QueryExpander): QueryExpander {
+  const lock = makeLock();
+  return {
+    modelName: expander.modelName,
+    expand: (query) => lock(() => expander.expand(query)),
+    close: async () => expander.close?.(),
+  };
+}
+
 /** Everything the tools share for the life of the process: config, one
- * SQLite connection, one embedding provider, and the lock serializing tool
- * bodies. The HTTP transport builds a fresh `McpServer` per request (it's
+ * SQLite connection, one of each model, and the record of tool calls in
+ * flight. The HTTP transport builds a fresh `McpServer` per request (it's
  * stateless) over this same context, so the model is loaded once. */
 export interface QkbContext {
   cfg: Config;
@@ -103,24 +132,35 @@ export interface QkbContext {
   /** Built up front but load their models only on first use. */
   reranker: Reranker;
   expander: QueryExpander;
-  withLock: Lock;
+  /** Run a tool body, counting it as in flight until it settles. */
+  track: <T>(fn: () => T | Promise<T>) => Promise<T>;
   close(): void;
+  /** `close()` once no tracked call is in flight, including calls that start
+   * while this waits. */
+  closeWhenIdle(): Promise<void>;
 }
 
 export async function createContext(cfg?: Config): Promise<QkbContext> {
   const cfgObj = cfg ?? loadConfig();
   const conn: Database.Database = connect(cfgObj.dbPath, cfgObj.embeddingDim);
   const provider = serializeProvider(await getProvider(cfgObj));
-  const reranker = getReranker(cfgObj);
-  const expander = getExpander(cfgObj);
+  const reranker = serializeReranker(getReranker(cfgObj));
+  const expander = serializeExpander(getExpander(cfgObj));
+  const inFlight = new Set<Promise<unknown>>();
   let closed = false;
-  return {
+  const ctx: QkbContext = {
     cfg: cfgObj,
     conn,
     provider,
     reranker,
     expander,
-    withLock: makeLock(),
+    track(fn) {
+      const run = (async () => fn())();
+      inFlight.add(run);
+      const done = () => inFlight.delete(run);
+      run.then(done, done);
+      return run;
+    },
     close() {
       if (closed) return;
       closed = true;
@@ -129,7 +169,12 @@ export async function createContext(cfg?: Config): Promise<QkbContext> {
       void expander.close?.();
       conn.close();
     },
+    async closeWhenIdle() {
+      while (inFlight.size > 0) await Promise.allSettled(inFlight);
+      ctx.close(); // no await since the check, so no call can start in between
+    },
   };
+  return ctx;
 }
 
 /** The `search` tool's description: what it searches, plus the vault names and
@@ -176,7 +221,7 @@ function searchToolDescription(cfg: Config): string {
  * provider open (the HTTP transport makes one server per request).
  */
 export function createMcpServer(ctx: QkbContext): McpServer {
-  const { cfg: cfgObj, conn, provider, reranker, expander, withLock } = ctx;
+  const { cfg: cfgObj, conn, provider, reranker, expander, track } = ctx;
   const server = new McpServer({ name: "qkb", version: readVersion() });
 
   server.registerTool(
@@ -200,7 +245,7 @@ export function createMcpServer(ctx: QkbContext): McpServer {
       }),
     },
     async (args) => {
-      return withLock(async () => {
+      return track(async () => {
         try {
           const results = await executeSearch(
             conn,
@@ -269,7 +314,7 @@ export function createMcpServer(ctx: QkbContext): McpServer {
       }),
     },
     async (args) => {
-      return withLock(() => {
+      return track(() => {
         try {
           const doc = getDocument(
             conn,
@@ -309,7 +354,7 @@ export function createMcpServer(ctx: QkbContext): McpServer {
         "fields with their descriptions and most common values, last ingestion time.",
     },
     async () => {
-      return withLock(() => {
+      return track(() => {
         const storage = new Storage(conn);
         const stats = storage.stats();
         const counts = new Map(storage.vaultCounts().map((c) => [c.vault, c.documents]));
@@ -408,10 +453,9 @@ export async function runServer(opts: ServeOptions = {}): Promise<void> {
       if (closed) return;
       closed = true;
       await watcher?.stop();
-      // Let a tool call that is mid-flight finish with the connection and
+      // Let tool calls that are mid-flight finish with the connection and
       // provider before they are closed under it.
-      await ctx.withLock(() => undefined);
-      ctx.close();
+      await ctx.closeWhenIdle();
     }
   }
   serveStdio(() => createMcpServer(ctx), {
@@ -449,6 +493,5 @@ export async function runHttpServer(opts: HttpServeOptions = {}): Promise<void> 
   });
   await http.close();
   await watcher?.stop();
-  await ctx.withLock(() => undefined); // let an in-flight tool call finish
-  ctx.close();
+  await ctx.closeWhenIdle(); // lets in-flight tool calls finish
 }
