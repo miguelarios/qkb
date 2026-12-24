@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS documents (
     fields_text    TEXT NOT NULL DEFAULT '',
     stem_key       TEXT NOT NULL DEFAULT '',  -- lower(file name without .md), for [[links]]
     path_key       TEXT NOT NULL DEFAULT '',  -- lower(vault path without .md), for [[dir/Note]]
-    body_line      INTEGER                    -- file line the body starts on (#15)
+    body_line      INTEGER,                   -- file line the body starts on (#15)
+    fts_rowid      INTEGER                    -- its documents_fts row; a hint, see Storage.deleteFtsRow
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
     title, aliases, headings, tags, sibling_fields, fields, body, type, doc_id UNINDEXED,
@@ -94,6 +95,7 @@ CREATE INDEX IF NOT EXISTS idx_links_target ON links(target);
  * would force a full re-embed); ingest fills them in for existing notes. */
 const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["documents", "body_line", "INTEGER"],
+  ["documents", "fts_rowid", "INTEGER"],
   ["chunks", "start_line", "INTEGER"],
   ["chunks", "end_line", "INTEGER"],
 ];
