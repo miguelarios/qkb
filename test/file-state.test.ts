@@ -64,7 +64,8 @@ const DIM = 8;
 const id = (n: number): string => `f47ac10b-58cc-4372-a567-${String(n).padStart(12, "0")}`;
 const note = (n: number, body = `note ${n}`): string =>
   `---\nid: ${id(n)}\ndate: 2026-01-01\n---\n${body}\n`;
-const DAY = 24 * 3600 * 1000;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 
 /** A stat with some values replaced, as a mount with other habits gives it. */
 const withStat = (stats: BigIntStats, values: Partial<BigIntStats>): BigIntStats => ({
@@ -83,7 +84,8 @@ describe("skipping notes whose file did not change (#44)", () => {
     vault = mkdtempSync(join(tmpdir(), "qkb-vault-"));
     cfg = loadConfig("/nonexistent/qkb-test-config.yaml", {});
     cfg.vaultPath = vault;
-    now = Date.now();
+    // No note of these tests has its hourly turn in the minutes after this.
+    now = Date.UTC(2026, 0, 1);
     vi.spyOn(Date, "now").mockImplementation(() => now);
     Object.assign(disk, { opened: [], type: EXT4, slow: false, stat: (s: BigIntStats) => s });
   });
@@ -102,7 +104,7 @@ describe("skipping notes whose file did not change (#44)", () => {
   }
 
   /** A pass `after` ms later than the one before. `opened`: the notes it read. */
-  async function pass(options: Parameters<typeof ingestVault>[2] = {}, after = 300_000) {
+  async function pass(options: Parameters<typeof ingestVault>[2] = {}, after = 4000) {
     now += after;
     disk.opened = [];
     const stats = await ingestVault(conn, cfg, options);
@@ -247,16 +249,37 @@ describe("skipping notes whose file did not change (#44)", () => {
     expect(await pass()).toMatchObject({ opened: ["a.md"], stats: { unchanged: 1 } });
   });
 
-  it("reads every note again after a day", async () => {
+  it("reads every note once an hour, a few in each pass", async () => {
+    const names = Array.from({ length: 120 }, (_, i) => `Note ${i}.md`);
+    for (const [i, name] of names.entries()) write(name, note(i));
+    await settle();
+    for (let hour = 0; hour < 3; hour++) {
+      const opened: string[][] = [];
+      for (let i = 0; i < 12; i++) opened.push((await pass({}, 5 * MINUTE)).opened);
+      expect(opened.flat().sort()).toEqual([...names].sort());
+      expect(Math.max(...opened.map((o) => o.length))).toBeLessThan(30); // 10 on average
+    }
+  });
+
+  it("finds an edit that no stat shows within an hour", async () => {
+    write("a.md", note(1, "one"));
+    disk.stat = (s) => withStat(s, { mtimeNs: 1n, ctimeNs: 1n });
+    await settle();
+    write("a.md", note(1, "two"));
+    expect((await pass()).opened).toEqual([]);
+    for (let i = 0; i < 12; i++) await pass({}, 5 * MINUTE);
+    expect(bodies()["a.md"]).toBe("two");
+  });
+
+  it("reads every note when the last pass was an hour ago, or the clock was put back", async () => {
     write("a.md", note(1));
     write("b.md", note(2));
     await settle();
-    expect((await pass({}, DAY - 1)).opened).toEqual([]);
-    expect((await pass({}, 1)).opened).toEqual(["a.md", "b.md"]);
+    expect((await pass({}, HOUR)).opened).toEqual(["a.md", "b.md"]);
     expect((await pass()).opened).toEqual([]);
-    // The clock was put back: nothing says how long ago that was.
-    expect((await pass({}, -DAY)).opened).toEqual(["a.md", "b.md"]);
-    await pass({}, -100 * DAY);
+    // Nothing says how long ago that was.
+    expect((await pass({}, -MINUTE)).opened).toEqual(["a.md", "b.md"]);
+    await pass({}, -2400 * HOUR);
     await pass();
     expect((await pass()).opened).toEqual([]);
   });

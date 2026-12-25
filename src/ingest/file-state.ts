@@ -18,8 +18,9 @@
  *   stat as it was. A row is used once a note was read again, with the same
  *   stat, `SETTLE_MS` or more after that stat was first seen. This takes one
  *   more read per edit, and does not depend on a file server's clock.
- * - Every note is read at least once per `MAX_AGE_MS` whatever its stat says.
- *   Writes through an already dirty mmap page change no timestamp and wait for it.
+ * - Every note is read once an hour whatever its stat says, in the first pass
+ *   after its turn (see `turn`). Writes through an already dirty mmap page
+ *   change no timestamp and wait for it.
  */
 
 import { createHash } from "node:crypto";
@@ -33,7 +34,7 @@ import { RESERVED_METADATA_KEY } from "../types.js";
 import { readVersion } from "../version.js";
 
 const SETTLE_MS = 3000;
-const MAX_AGE_MS = 24 * 3600 * 1000;
+const HOUR_MS = 3600 * 1000;
 /** Rows per transaction, so that writing them never holds the loop for long. */
 const BATCH = 500;
 
@@ -65,6 +66,17 @@ interface Row extends NoteResult {
 
 export function fileSignature(s: BigIntStats): string {
   return `${s.dev} ${s.ino} ${s.size} ${s.mtimeNs} ${s.ctimeNs}`;
+}
+
+/** How many turns to be read the note at `path` has had by `time`. It gets one
+ * every hour, at a minute that depends on its path, so that in watch mode each
+ * pass reads a few notes instead of one pass an hour reading them all. */
+function turn(path: string, time: number): number {
+  let hash = 0x811c9dc5; // FNV-1a
+  for (let i = 0; i < path.length; i++) {
+    hash = Math.imul(hash ^ path.charCodeAt(i), 0x01000193);
+  }
+  return Math.floor((time + ((hash >>> 0) % HOUR_MS)) / HOUR_MS);
 }
 
 /** True if ctime on this device tells what mtime does not: a file system known
@@ -131,12 +143,12 @@ export class FileStates {
     for (const row of rows) this.rows.set(row.path, row);
   }
 
-  /** Read long enough after its signature appeared, and not too long ago. */
+  /** Read long enough after its signature appeared, and since its last turn. */
   private settled(row: Row): boolean {
     return (
       row.readAt - row.seenAt >= SETTLE_MS &&
       row.readAt <= this.now &&
-      this.now - row.readAt < MAX_AGE_MS
+      turn(row.path, row.readAt) === turn(row.path, this.now)
     );
   }
 
