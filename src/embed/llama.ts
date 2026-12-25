@@ -11,7 +11,8 @@
  * first `embed`/`embedQuery` call, not done at construction, so
  * `getProvider()` and `modelName` never touch the filesystem or network.
  */
-import { parse } from "node:path";
+import { statSync } from "node:fs";
+import { join, parse } from "node:path";
 import type { DownloadProgressFn } from "./models.js";
 import { ensureModel } from "./models.js";
 import { applyTemplate, defaultFormats, validatedTemplate } from "./templates.js";
@@ -97,6 +98,7 @@ export class LlamaProvider implements EmbeddingProvider {
   private _context: LlamaEmbeddingContextLike | undefined;
   private _contextPromise: Promise<LlamaEmbeddingContextLike> | undefined;
   private _loadedModel: DisposableModel | undefined;
+  private _warmUp: Promise<void> | undefined;
 
   constructor(
     ggufRepo: string,
@@ -140,9 +142,10 @@ export class LlamaProvider implements EmbeddingProvider {
    * parallel `ensureModel()` downloads would race on the same `.gguf.part`
    * file. The memo is cleared on failure so a failed load can be retried.
    */
-  private getContext(): Promise<LlamaEmbeddingContextLike> {
+  private async getContext(): Promise<LlamaEmbeddingContextLike> {
+    if (this._warmUp) await this._warmUp;
     if (this._context) {
-      return Promise.resolve(this._context);
+      return this._context;
     }
     if (!this._contextPromise) {
       const loader = this._contextLoader ?? (() => this.loadReal());
@@ -159,7 +162,23 @@ export class LlamaProvider implements EmbeddingProvider {
     return this._contextPromise;
   }
 
-  private async loadReal(): Promise<LlamaEmbeddingContextLike> {
+  /** See `EmbeddingProvider.warmUp`. Never rejects: a failure here is left
+   * for the first real call, which loads again and reports its own error. */
+  warmUp(): Promise<void> {
+    this._warmUp ??= (async () => {
+      try {
+        if (this._context || this._contextPromise) return;
+        // Same test as ensureModel's, so it finds the file and never downloads.
+        if (!statSync(join(this._cacheDir, this._ggufFile)).isFile()) return;
+        this._context = await (this._contextLoader ?? (() => this.loadReal("never")))();
+      } catch {}
+    })();
+    return this._warmUp;
+  }
+
+  /** `build: "never"` makes a missing llama.cpp binary an error; by default
+   * node-llama-cpp then downloads the source and compiles it. */
+  private async loadReal(build?: "never"): Promise<LlamaEmbeddingContextLike> {
     const modelPath = await ensureModel(
       this._ggufRepo,
       this._ggufFile,
@@ -168,7 +187,7 @@ export class LlamaProvider implements EmbeddingProvider {
       this._onDownloadProgress,
     );
     const { getLlama } = await import("node-llama-cpp");
-    const llama = await getLlama();
+    const llama = await getLlama(build && { build });
     // `gpuLayers: "auto"` (node-llama-cpp's own default — offload as many
     // layers as fit in available VRAM, computed against the model's actual
     // size). Do NOT use `-1`: that's llama-cpp-python's "offload all

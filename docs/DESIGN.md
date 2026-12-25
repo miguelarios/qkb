@@ -697,6 +697,8 @@ POST /mcp       # MCP JSON-RPC (Streamable HTTP, stateless)
 GET  /health    # liveness probe
 ```
 
+One second after it starts, it loads the embedding model in the background so the first search doesn't wait for it; this only happens for the `llama` provider, when the model file is already downloaded and the index has been embedded. A stdio server loads the model on its first search instead, because a client may spawn one per session and never search.
+
 ---
 
 ## 10. Project Structure
