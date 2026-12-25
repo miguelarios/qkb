@@ -12,7 +12,7 @@ import { parse } from "node:path";
 import type { Config } from "../config.js";
 import type { DownloadProgressFn } from "../embed/models.js";
 import { ensureModel } from "../embed/models.js";
-import { sharedLlama } from "../embed/runtime.js";
+import { fitThreads, sharedLlama, withAllThreads } from "../embed/runtime.js";
 
 export interface Reranker {
   /** Relevance of each doc to `query`, in [0, 1], same order as `docs`. */
@@ -44,7 +44,7 @@ export class FakeReranker implements Reranker {
 
 /** Structural shape of node-llama-cpp's `LlamaRankingContext` we use. */
 interface RankingContextLike {
-  rankAll(query: string, documents: string[]): Promise<number[]>;
+  rank(query: string, document: string): Promise<number>;
   dispose(): Promise<void>;
 }
 
@@ -83,9 +83,11 @@ export class LlamaReranker implements Reranker {
       );
       const llama = await sharedLlama();
       const model = await llama.loadModel({ modelPath, gpuLayers: "auto" });
-      const ctx = await model.createRankingContext({
-        contextSize: Math.min(model.trainContextSize, RERANK_CONTEXT_SIZE),
-      });
+      const ctx = await withAllThreads(() =>
+        model.createRankingContext({
+          contextSize: Math.min(model.trainContextSize, RERANK_CONTEXT_SIZE),
+        }),
+      );
       return { ctx, model: model as unknown as ModelLike };
     })().catch((e: unknown) => {
       this.loading = undefined;
@@ -107,9 +109,11 @@ export class LlamaReranker implements Reranker {
       return tokens.length <= budget ? d : model.detokenize(tokens.slice(0, budget));
     });
     // Identical passages (duplicated notes, templates) are scored once.
-    const unique = [...new Set(fitted)];
-    const scores = await ctx.rankAll(query, unique);
-    const byText = new Map(unique.map((t, i) => [t, scores[i] ?? 0]));
+    const byText = new Map<string, number>();
+    for (const t of new Set(fitted)) {
+      fitThreads();
+      byText.set(t, await ctx.rank(query, t));
+    }
     return fitted.map((t) => byText.get(t) ?? 0);
   }
 

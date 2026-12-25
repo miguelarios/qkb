@@ -14,7 +14,7 @@
 import { parse } from "node:path";
 import type { DownloadProgressFn } from "./models.js";
 import { ensureModel } from "./models.js";
-import { sharedLlama } from "./runtime.js";
+import { fitThreads, sharedLlama, withAllThreads } from "./runtime.js";
 import { applyTemplate, defaultFormats, validatedTemplate } from "./templates.js";
 import type { EmbeddingProvider } from "./types.js";
 
@@ -207,15 +207,17 @@ export class LlamaProvider implements EmbeddingProvider {
     // vector came only from the LAST <=512-token slice, with no context
     // from earlier text. `embedRaw` truncates every input below
     // `contextSize`, so it always fits in one batch.
-    const embeddingContext = await model.createEmbeddingContext({
-      contextSize,
-      batchSize: contextSize,
-    });
+    const embeddingContext = await withAllThreads(() =>
+      model.createEmbeddingContext({ contextSize, batchSize: contextSize }),
+    );
     return {
       contextSize,
       tokenize: (text) => model.tokenize(text),
       detokenize: (tokens) => model.detokenize(tokens as Parameters<typeof model.detokenize>[0]),
-      getEmbeddingFor: (input) => embeddingContext.getEmbeddingFor(input),
+      getEmbeddingFor: (input) => {
+        fitThreads();
+        return embeddingContext.getEmbeddingFor(input);
+      },
       dispose: () => embeddingContext.dispose(),
     };
   }
