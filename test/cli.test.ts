@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -22,6 +23,7 @@ import {
   summarizeSkips,
 } from "../src/cli/ingest.js";
 import { createProgram } from "../src/cli.js";
+import { raiseThreadPoolSize } from "../src/threadpool.js";
 import { readVersion } from "../src/version.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -837,6 +839,39 @@ describe("qkb CLI (subprocess)", () => {
       }
     },
     15_000,
+  );
+
+  // The pool's size is fixed at its first use, so what counts is the thread
+  // count of the real process, not the variable: Node releases differ in
+  // whether they use the pool before the entry point's code runs.
+  it.skipIf(process.platform !== "linux")(
+    "starts with a larger thread pool, unless the user set its size",
+    async () => {
+      writeNote("a.md", ID1);
+      const threads = async (extra: Record<string, string>): Promise<number> => {
+        const dbPath = join(tmpDir, `pool-${extra.UV_THREADPOOL_SIZE ?? "default"}.db`);
+        env.QKB_DB_PATH = dbPath;
+        const { UV_THREADPOOL_SIZE: _, ...inherited } = process.env;
+        const child = spawn(process.execPath, [distCli, "watch"], {
+          env: { ...inherited, ...env, ...extra },
+          stdio: "ignore",
+        });
+        try {
+          await vi.waitFor(() => expect(committedDocuments()).toBe(1), 10_000);
+          return readdirSync(`/proc/${child.pid}/task`).length;
+        } finally {
+          const exited = new Promise((resolve) => child.on("exit", resolve));
+          child.kill("SIGTERM");
+          await exited;
+        }
+      };
+      const node: NodeJS.ProcessEnv = {};
+      raiseThreadPoolSize(node);
+      const expected = Number(node.UV_THREADPOOL_SIZE ?? 4);
+      const withFour = await threads({ UV_THREADPOOL_SIZE: "4" });
+      expect((await threads({})) - withFour).toBe(expected - 4);
+    },
+    30_000,
   );
 
   it("qkb mcp --http serves Streamable HTTP and shuts down cleanly on SIGTERM (#21)", async () => {

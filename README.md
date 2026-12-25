@@ -324,6 +324,11 @@ stopping the server ends a pass early; the next one picks up the rest. The
 database runs in WAL mode, so a separate
 `qkb ingest` can also run while a server is serving.
 
+On a slow disk such as a network folder, up to 16 notes are read at once. That
+needs a larger Node thread pool than the default 4: qkb asks for 20 threads on
+Node 22.18+ and 24.5+. On older releases, set `UV_THREADPOOL_SIZE=20` in the
+environment yourself, or only 3 are read at once. A value you set is kept.
+
 As a safety net, ingest refuses to run when a vault that has indexed notes
 suddenly contains none. That usually means an unmounted volume, not a real
 mass deletion. To really drop a vault, remove it from the config: its notes
