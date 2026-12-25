@@ -11,8 +11,8 @@ import { nativeBinding } from "./native.js";
  * the vault, so the next ingest + embed rebuilds it. */
 export const SCHEMA_VERSION = 2;
 
-/** Tokenizer of `documents_fts`. bm25.ts re-tokenizes pieces of a large note
- * with it, so both must stay the same. */
+/** Tokenizer of `documents_fts`. bm25.ts asks it for the terms of a query, so
+ * both must stay the same. */
 export const FTS_TOKENIZER = "porter unicode61";
 
 // v2 (#33–#36): every note with an `id` is indexed; `context`/`source` are
