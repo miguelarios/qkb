@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { connect } from "../src/db/schema.js";
@@ -420,5 +423,40 @@ describe("search/vector", () => {
     });
     expect(results).toEqual(inOneScan);
     expect(scans.length).toBe(2);
+  });
+
+  it("ranks one version of the index when another process writes between scans", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "qkb-vector-"));
+    conn.close();
+    conn = connect(join(dir, "qkb.db"), DIM);
+    const writer = connect(join(dir, "qkb.db"), DIM);
+    try {
+      insertDocs([["log-0", "log", log(400, 0.1)], ...singles(20)]);
+      const search = () => searchVector(conn, "q", new Filters(), 10, 5, atZero);
+      const before = await search();
+      const chunk = { index: 0, text: "closest", tokenCount: 1 };
+      let writes = 0;
+      const prepare = conn.prepare.bind(conn);
+      conn.prepare = ((sql: string) => {
+        const stmt = prepare(sql);
+        const all = stmt.all.bind(stmt);
+        stmt.all = (...args: unknown[]) => {
+          const rows = all(...args);
+          if (sql.includes("MATCH") && writes++ === 0) {
+            const note = makeNote({ id: "new", filePath: "new.md" });
+            new Storage(writer).upsert(note, "new", [chunk], [at(0)]);
+          }
+          return rows;
+        };
+        return stmt;
+      }) as typeof conn.prepare;
+      expect(await search()).toEqual(before);
+      expect(writes).toBe(2); // the write did land between two scans
+      expect((await search())[0]?.[0]).toBe("new");
+    } finally {
+      writer.close();
+      conn.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

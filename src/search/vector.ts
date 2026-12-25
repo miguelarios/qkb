@@ -62,81 +62,85 @@ export async function searchVector(
   const hasFilters = clause !== "1=1";
   const qvecBytes = new Float32Array(qvec);
 
-  let wanted = limit;
-  // Unfiltered, a larger pool costs next to nothing and usually saves the
-  // second scan; filtered, vec0 slows down with `k`, so start small.
-  let k = Math.min(Math.max(candidates, hasFilters ? limit : limit * 4), MAX_K);
-  if (hasFilters) {
-    const { docs } = conn
-      .prepare(
-        "SELECT COUNT(DISTINCT c.document_id) AS docs " +
-          `FROM chunks c JOIN documents d ON d.id = c.document_id WHERE ${clause}`,
-      )
-      .get(...params) as { docs: number };
-    if (docs === 0) {
-      return [];
-    }
-    if (docs <= limit) {
-      // Every matching document is a result, so ask for all their chunks now.
-      wanted = docs;
-      k = MAX_K;
-    }
-  }
-
-  const scan = (restrict: string, restrictParams: unknown[]) =>
-    // LEFT JOIN: a vector without a chunk row still counts towards `k`.
-    conn
-      .prepare(`
-    WITH knn AS (
-        SELECT chunk_id, distance
-        FROM chunks_vec
-        WHERE embedding MATCH ? AND k = ? ${restrict}
-    )
-    SELECT c.document_id AS doc_id,
-           1.0 - knn.distance AS score,
-           c.chunk_text AS chunk_text
-    FROM knn
-    LEFT JOIN chunks c ON c.id = knn.chunk_id
-    ORDER BY knn.distance ASC
-  `)
-      .all(qvecBytes, k, ...restrictParams) as {
-      doc_id: string | null;
-      score: number;
-      chunk_text: string;
-    }[];
-  const eligible =
-    "AND chunk_id IN (" +
-    "SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id " +
-    `WHERE ${clause}`;
-
-  const out: [string, number, string][] = [];
-  const seen = new Set<string>();
-  let rows = hasFilters ? scan(`${eligible})`, params) : scan("", []);
-  while (true) {
-    const before = out.length;
-    for (const r of rows) {
-      // already best-first; keep best chunk per document
-      if (r.doc_id === null || seen.has(r.doc_id)) {
-        continue;
+  // One read transaction, so that a commit by another connection between two
+  // scans cannot mix two versions of the index in one ranking.
+  return conn.transaction((): [string, number, string][] => {
+    let wanted = limit;
+    // Unfiltered, a larger pool costs next to nothing and usually saves the
+    // second scan; filtered, vec0 slows down with `k`, so start small.
+    let k = Math.min(Math.max(candidates, hasFilters ? limit : limit * 4), MAX_K);
+    if (hasFilters) {
+      const { docs } = conn
+        .prepare(
+          "SELECT COUNT(DISTINCT c.document_id) AS docs " +
+            `FROM chunks c JOIN documents d ON d.id = c.document_id WHERE ${clause}`,
+        )
+        .get(...params) as { docs: number };
+      if (docs === 0) {
+        return [];
       }
-      seen.add(r.doc_id);
-      out.push([r.doc_id, r.score, r.chunk_text]);
-      if (out.length >= wanted) {
+      if (docs <= limit) {
+        // Every matching document is a result, so ask for all their chunks now.
+        wanted = docs;
+        k = MAX_K;
+      }
+    }
+
+    const scan = (restrict: string, restrictParams: unknown[]) =>
+      // LEFT JOIN: a vector without a chunk row still counts towards `k`.
+      conn
+        .prepare(`
+      WITH knn AS (
+          SELECT chunk_id, distance
+          FROM chunks_vec
+          WHERE embedding MATCH ? AND k = ? ${restrict}
+      )
+      SELECT c.document_id AS doc_id,
+             1.0 - knn.distance AS score,
+             c.chunk_text AS chunk_text
+      FROM knn
+      LEFT JOIN chunks c ON c.id = knn.chunk_id
+      ORDER BY knn.distance ASC
+    `)
+        .all(qvecBytes, k, ...restrictParams) as {
+        doc_id: string | null;
+        score: number;
+        chunk_text: string;
+      }[];
+    const eligible =
+      "AND chunk_id IN (" +
+      "SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id " +
+      `WHERE ${clause}`;
+
+    const out: [string, number, string][] = [];
+    const seen = new Set<string>();
+    let rows = hasFilters ? scan(`${eligible})`, params) : scan("", []);
+    while (true) {
+      const before = out.length;
+      for (const r of rows) {
+        // already best-first; keep best chunk per document
+        if (r.doc_id === null || seen.has(r.doc_id)) {
+          continue;
+        }
+        seen.add(r.doc_id);
+        out.push([r.doc_id, r.score, r.chunk_text]);
+        if (out.length >= wanted) {
+          break;
+        }
+      }
+      if (out.length >= wanted || rows.length < k) {
         break;
       }
+      // Mostly distinct documents: another pool this size will do. Otherwise long
+      // documents are crowding it, so get past as many of their chunks as possible.
+      if ((out.length - before) * 2 < rows.length) {
+        k = MAX_K;
+      }
+      rows = scan(`${eligible} AND c.document_id NOT IN (SELECT value FROM json_each(?)))`, [
+        ...params,
+        JSON.stringify([...seen]),
+      ]);
     }
-    if (out.length >= wanted || rows.length < k) {
-      break;
-    }
-    // Mostly distinct documents: another pool this size will do. Otherwise long
-    // documents are crowding it, so get past as many of their chunks as possible.
-    if ((out.length - before) * 2 < rows.length) {
-      k = MAX_K;
-    }
-    rows = scan(`${eligible} AND c.document_id NOT IN (SELECT value FROM json_each(?)))`, [
-      ...params,
-      JSON.stringify([...seen]),
-    ]);
-  }
-  return out.slice(0, limit);
+    return out.slice(0, limit);
+  })();
 }
