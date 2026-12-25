@@ -147,12 +147,8 @@ export function sanitizeQuery(query: string): string {
 /** Index of the body column, for snippet(). */
 const BODY_COLUMN = FTS_COLUMNS.indexOf("body");
 
-/** `snippet()` call for one column. The markers are inlined as literal SQL
- * text (not bound params) — the internal control-char ones (see
- * MATCH_START/MATCH_END's comment above), not the public `[`/`]`. */
-function snippetSql(table: string, column: number): string {
-  return `snippet(${table}, ${column}, '${MATCH_START}', '${MATCH_END}', '…', 12)`;
-}
+/** Tokens in a snippet. */
+const SNIPPET_TOKENS = 12;
 
 /** Bodies longer than this many characters get their snippet from
  * `largeSnippet`: the cost of FTS5's own `snippet()` grows with the square of
@@ -160,74 +156,190 @@ function snippetSql(table: string, column: number): string {
 export const LARGE_BODY_CHARS = 64 * 1024;
 
 const PIECE_CHARS = 2000;
-/** Shared by neighbouring pieces, so a hit near a cut keeps its context. */
+/** Shared by neighbouring pieces, so a phrase across a cut is whole in one. */
 const PIECE_OVERLAP = 200;
-/** A character no FTS5 token contains, where a body can be cut: ASCII other
- * than letters and digits, or CJK space/comma/full stop. */
-const PIECE_BREAK = /[^A-Za-z0-9\u0080-\uffff]|[\u3000-\u3002]/g;
+/** A character no FTS5 token contains, where a body can be cut. */
+const PIECE_BREAK = /[^\p{L}\p{N}\p{M}\p{Co}\p{Cn}]/gu;
+/** A token as FTS5's unicode61 sees it, which takes only these combining marks
+ * for part of one. Only used to measure windows: FTS5 itself finds the hits. */
+const TOKEN =
+  /[\p{L}\p{N}\p{Co}](?:[\p{L}\p{N}\p{Co}]|[\u0300-\u0304\u0306-\u030c\u030f\u0311\u031b\u0323-\u0328\u032d\u032e\u0330\u0331])*/gu;
 
-function* pieces(body: string): Generator<string> {
+function* pieces(body: string): Generator<{ at: number; text: string }> {
   const cutAfter = (from: number): number => {
     PIECE_BREAK.lastIndex = from;
     const m = PIECE_BREAK.exec(body);
-    return m ? m.index + 1 : body.length;
+    return m ? m.index + m[0].length : body.length;
   };
   for (let start = 0; ; ) {
     const end = cutAfter(start + PIECE_CHARS);
-    yield body.slice(start, end);
+    yield { at: start, text: body.slice(start, end) };
     if (end === body.length) return;
     start = cutAfter(end - PIECE_OVERLAP);
   }
 }
 
-/** How many different words `snippet` marks. */
-function distinctMarks(snippet: string): number {
-  const marked = snippet.split(MATCH_START).slice(1);
-  return new Set(marked.map((s) => s.slice(0, s.indexOf(MATCH_END)).toLowerCase())).size;
+/** A marked stretch of a body, `[start, end)`, and the query words in it. */
+interface Hit {
+  start: number;
+  end: number;
+  words: number[];
 }
 
-/**
- * Snippet for a large body in time linear in its length: index it piece by
- * piece in a throwaway in-memory FTS5 table, let `snippet()` pick the best
- * window of each piece, and keep the one marking the most different words
- * (the first on a tie). FTS5 still does all tokenizing and marking, so every
- * mark is a real hit, but the window may differ from the one `snippet()` would
- * pick over the whole body. `null` when no piece has a hit.
- */
-function largeSnippet(body: string, match: string): string | null {
+/** Every hit of `words` in `body`, in order. FTS5 finds them, in pieces of the
+ * body indexed in a throwaway in-memory table: `highlight()` over the whole
+ * body would copy it once per hit. */
+function findHits(body: string, words: string[]): Hit[] {
   const db = new Database(":memory:", { nativeBinding: nativeBinding() });
   try {
-    db.exec(`CREATE VIRTUAL TABLE pieces USING fts5(body, tokenize='${FTS_TOKENIZER}')`);
-    const insert = db.prepare("INSERT INTO pieces (body) VALUES (?)");
-    const count = db.transaction(() => {
-      let n = 0;
-      for (const piece of pieces(body)) {
-        insert.run(piece);
-        n++;
-      }
-      return n;
+    db.exec(`CREATE VIRTUAL TABLE pieces USING fts5(text, tokenize='${FTS_TOKENIZER}');
+             CREATE VIRTUAL TABLE marked USING fts5(text, tokenize='${FTS_TOKENIZER}')`);
+    const starts: number[] = [];
+    const insertPiece = db.prepare("INSERT INTO pieces (rowid, text) VALUES (?, ?)");
+    db.transaction(() => {
+      for (const { at, text } of pieces(body)) insertPiece.run(starts.push(at), text);
     })();
     // A query word may only be in the note's title or fields, hence OR.
     const rows = db
       .prepare(
-        `SELECT rowid AS piece, ${snippetSql("pieces", 0)} AS snip
+        `SELECT rowid AS piece, highlight(pieces, 0, '${MATCH_START}', '${MATCH_END}') AS text
          FROM pieces WHERE pieces MATCH ? ORDER BY rowid`,
       )
-      .all(match.replaceAll('" "', '" OR "')) as { piece: number; snip: string }[];
-    let best: { piece: number; snip: string } | null = null;
-    let most = 0;
-    for (const row of rows) {
-      const n = distinctMarks(row.snip);
-      if (n > most) [best, most] = [row, n];
+      .all(words.map((w) => `"${w}"`).join(" OR ")) as { piece: number; text: string }[];
+
+    const spans: { start: number; end: number }[] = [];
+    for (const { piece, text } of rows) {
+      let at = starts[piece - 1] ?? 0;
+      for (const [i, part] of text.split(MATCH_START).entries()) {
+        const length = i === 0 ? 0 : part.indexOf(MATCH_END);
+        const last = spans.at(-1);
+        // The overlap repeats hits of the piece before.
+        if (length > 0 && last && at < last.end) last.end = Math.max(last.end, at + length);
+        else if (length > 0) spans.push({ start: at, end: at + length });
+        at += part.length - (i === 0 ? 0 : MATCH_END.length);
+      }
     }
-    if (best === null) return null;
-    // At a cut, the note goes on although the piece doesn't.
-    const head = best.piece > 1 && !best.snip.startsWith("…") ? "…" : "";
-    const tail = best.piece < count && !best.snip.endsWith("…") ? "…" : "";
-    return head + best.snip + tail;
+
+    // Which query words a hit stands for, asked once per spelling.
+    const wordsOf = new Map<string, number[]>();
+    const spellings: number[][] = [];
+    const insertMarked = db.prepare("INSERT INTO marked (rowid, text) VALUES (?, ?)");
+    db.transaction(() => {
+      for (const { start, end } of spans) {
+        const text = body.slice(start, end);
+        if (wordsOf.has(text)) continue;
+        const found: number[] = [];
+        wordsOf.set(text, found);
+        insertMarked.run(spellings.push(found), text);
+      }
+    })();
+    const matching = db.prepare("SELECT rowid FROM marked WHERE marked MATCH ?").pluck();
+    for (const [i, word] of words.entries()) {
+      for (const id of matching.all(`"${word}"`) as number[]) spellings[id - 1]?.push(i);
+    }
+    return spans.map((s) => ({ ...s, words: wordsOf.get(body.slice(s.start, s.end)) ?? [] }));
   } finally {
     db.close();
   }
+}
+
+/**
+ * What `snippet()` gives for a large body, in time linear in its length.
+ * Follows FTS5's own choice of window: 1000 points for each query word in it,
+ * 1 for each repeat, 100 for opening a sentence (120 the note), first best
+ * wins. `null` when nothing in the body matches.
+ */
+function largeSnippet(rawBody: string, query: string): string | null {
+  // These would shift the positions of the hits.
+  const body = [MATCH_START, MATCH_END, "\0"].reduce((s, c) => s.replaceAll(c, " "), rawBody);
+  const counts = new Map<string, number>();
+  for (const t of queryTokens(query)) counts.set(t, (counts.get(t) ?? 0) + 1);
+  const weights = [...counts.values()];
+  const hits = findHits(body, [...counts.keys()]);
+  if (hits.length === 0) return null;
+
+  const tokenStart: number[] = [];
+  const tokenEnd: number[] = [];
+  for (const m of body.matchAll(TOKEN)) {
+    tokenStart.push(m.index);
+    tokenEnd.push(m.index + m[0].length);
+  }
+  const count = tokenStart.length;
+  /** To FTS5, a sentence starts after a full stop or colon. */
+  const opensSentence = (token: number): boolean => {
+    if (token === 0) return true;
+    let i = (tokenStart[token] as number) - 1;
+    while (" \t\n\r".includes(body.charAt(i))) i--; // stops at the previous token
+    return ".:".includes(body.charAt(i));
+  };
+
+  // The first and last token of each hit.
+  const first: number[] = [];
+  const last: number[] = [];
+  let token = 0;
+  for (const { start, end } of hits) {
+    while (token + 1 < count && (tokenStart[token + 1] as number) <= start) token++;
+    first.push(token);
+    while (token + 1 < count && (tokenStart[token + 1] as number) < end) token++;
+    last.push(token);
+  }
+
+  /** Score of the window at `from`, whose first hit is `hit`. */
+  const scoreAt = (from: number, hit: number): { score: number; lastHit: number } => {
+    const seen = new Set<number>();
+    let score = 0;
+    let i = hit;
+    for (; i < hits.length && (first[i] as number) < from + SNIPPET_TOKENS; i++) {
+      for (const w of hits[i]?.words ?? []) {
+        const n = weights[w] ?? 1;
+        score += seen.has(w) ? n : 1000 * n;
+        seen.add(w);
+      }
+    }
+    return { score, lastHit: i - 1 };
+  };
+
+  let best = 0;
+  let from = 0;
+  let sentence = 0; // the last sentence start up to the hit, and its first hit
+  let sentenceHit = 0;
+  let next = 1;
+  let scored = -1;
+  for (let hit = 0; hit < hits.length; hit++) {
+    const at = first[hit] as number;
+    const { score, lastHit } = scoreAt(at, hit);
+    if (score > best) {
+      best = score;
+      // Centre the hits in the window.
+      const width = (last[lastHit] as number) + 1 - at;
+      const start = at - Math.trunc((SNIPPET_TOKENS - width) / 2);
+      from = Math.max(0, Math.min(start, count - SNIPPET_TOKENS));
+    }
+    for (; next <= at; next++) {
+      if (opensSentence(next)) sentence = next;
+    }
+    if (sentence === scored || sentence >= at) continue;
+    scored = sentence;
+    while ((first[sentenceHit] as number) < sentence) sentenceHit++;
+    const opening = scoreAt(sentence, sentenceHit).score + (sentence === 0 ? 120 : 100);
+    if (opening > best) {
+      best = opening;
+      from = sentence;
+    }
+  }
+
+  const until = from + SNIPPET_TOKENS;
+  const textStart = from === 0 ? 0 : (tokenStart[from] as number);
+  const textEnd = until >= count ? body.length : (tokenEnd[until - 1] as number);
+  let text = from === 0 ? "" : "…";
+  let at = textStart;
+  for (const { start, end } of hits) {
+    if (end <= textStart || start >= textEnd) continue;
+    const [a, b] = [Math.max(start, textStart), Math.min(end, textEnd)];
+    text += body.slice(at, a) + MATCH_START + body.slice(a, b) + MATCH_END;
+    at = b;
+  }
+  return text + body.slice(at, textEnd) + (until >= count ? "" : "…");
 }
 
 /**
@@ -246,7 +358,8 @@ function largeSnippet(body: string, match: string): string | null {
  * search — returns `[]` in that case without touching the database.
  *
  * Rows are ranked first and snippets built only for the ones returned: a
- * `snippet()` in the ranked query would run for every matching note.
+ * `snippet()` in the ranked query also runs for each row that enters the
+ * running top `limit` and is pushed out again.
  *
  * Ported from `bm25.py`'s `search_bm25`.
  */
@@ -278,7 +391,9 @@ export function searchBm25(
     ORDER BY score DESC
     LIMIT ?
   `;
-  const snippetOf = snippetSql("documents_fts", BODY_COLUMN);
+  // The markers are inlined as literal SQL text (not bound params) — the
+  // internal control-char ones (see MATCH_START/MATCH_END's comment above).
+  const snippetOf = `snippet(documents_fts, ${BODY_COLUMN}, '${MATCH_START}', '${MATCH_END}', '…', ${SNIPPET_TOKENS})`;
   const from = "FROM documents_fts WHERE documents_fts MATCH ? AND rowid = ?";
   // One read transaction, so a write from another connection can't remove or
   // replace a ranked note before its snippet is read.
@@ -303,7 +418,7 @@ export function searchBm25(
       return [
         r.doc_id,
         r.score,
-        large ? (largeSnippet(text, match) ?? nativeSnippet(rowid)) : text,
+        large ? (largeSnippet(text, query) ?? nativeSnippet(rowid)) : text,
       ];
     });
   })();

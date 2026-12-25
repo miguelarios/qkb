@@ -298,6 +298,52 @@ describe("search/bm25", () => {
         );
       });
 
+      it("keeps the words after a hit at a cut in a large note", async () => {
+        const lines = `Use concat here.\n${filler(1950)}`;
+        const head = `${lines}${"y".repeat(1996 - lines.length)}\n`;
+        const line = "cat food is stored in the garage near the door.";
+        // The first piece ends after "cat ".
+        await add("n1", "One", `${head}${line}\n${filler(LARGE_BODY_CHARS)}`);
+        const got = snippets("cat").get("n1") ?? "";
+        expect(got).toBe(native("cat", "n1"));
+        expect(firstMatchLine(got)).toBe(line);
+      });
+
+      it("counts query words, not spellings, when choosing a passage", async () => {
+        const text = filler(LARGE_BODY_CHARS);
+        const passages = [
+          "run running runs in the park",
+          "the server was running fine",
+          "cafe café cafés here",
+          "cafe menu",
+        ];
+        await add("n1", "One", `${text}\n${passages.join(`\n${text}\n`)}\n${text}`);
+        expect(snippets("running server").get("n1")).toContain(
+          "the \u0001server\u0002 was \u0001running\u0002 fine",
+        );
+        expect(snippets("cafe menu").get("n1")).toContain("\u0001cafe\u0002 \u0001menu\u0002");
+      });
+
+      it("chooses the passage of a large note that FTS5's snippet() would", async () => {
+        const text = filler(4000);
+        const passages = [
+          "The server was running. It runs: a foo_bar, foo-bar baz.",
+          "One proxy, then another proxy and the backup server",
+          "Backup plan. The proxy is behind the server, see example.com/a.b?c=d",
+          "Café menus\u00a0and cafe\u0301 menu？会议记录。服务器 备份，会议！",
+          "हिन्दी में लिखा 🎉 party 🎉 time",
+        ];
+        const body = Array.from({ length: 20 }, (_, i) => passages[i % 5] + text).join("\n");
+        await add("n1", "One", `${body}\nlast proxy`);
+        for (const q of [
+          ...["proxy", "server", "running server", "foo_bar", "foo foo_bar baz", "cafe menu"],
+          ...["proxy backup server", "proxy proxy backup", "会议 备份", "हिन्दी", "party time"],
+          ...["last proxy", "a b c d", "plain nothing", "much"],
+        ]) {
+          expect(snippets(q).get("n1"), q).toBe(native(q, "n1"));
+        }
+      });
+
       it("opens with the first words when a large note matches only by title", async () => {
         await add("n1", "Traefik", filler(2 * LARGE_BODY_CHARS));
         expect(snippets("traefik").get("n1")).toBe(native("traefik", "n1"));
