@@ -20,6 +20,8 @@ function setup() {
       if (state.fail) throw new Error("model failed");
       return docs.map((d) => score(query, d));
     },
+    // The same for a caller that goes one passage at a time.
+    rank: async (query: string, doc: string) => (await ctx.rankAll(query, [doc]))[0],
     dispose: async () => {
       state.disposed++;
     },
