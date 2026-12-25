@@ -19,6 +19,7 @@
  *   stat, `SETTLE_MS` or more after that stat was first seen. This takes one
  *   more read per edit, and does not depend on a file server's clock.
  * - Every note is read at least once per `MAX_AGE_MS` whatever its stat says.
+ *   Writes through an already dirty mmap page change no timestamp and wait for it.
  */
 
 import { createHash } from "node:crypto";
@@ -39,8 +40,8 @@ const BATCH = 500;
 /** `statfs` types of Linux file systems that maintain ctime themselves:
  * ext2-4, xfs, btrfs, zfs, tmpfs, overlay. */
 const KEEPS_CTIME = new Set([0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1, 0x01021994, 0x794c7630]);
-/** FAT has no ctime; older kernels report the creation time as one. */
-const FAT = 0x4d44;
+/** FAT and exFAT have no ctime; older kernels report the creation time as one. */
+const NO_CTIME = new Set([0x4d44, 0x2011bab0]);
 
 /** What the parse of a note gave; all null for one without an id. */
 export interface NoteResult {
@@ -71,10 +72,10 @@ export function fileSignature(s: BigIntStats): string {
 async function keepsCtime(path: string, signatures: string[]): Promise<boolean> {
   const type = await statfs(path).then(
     (s) => s.type,
-    () => FAT, // cannot tell
+    () => null, // cannot tell
   );
+  if (type === null || NO_CTIME.has(type)) return false;
   if (KEEPS_CTIME.has(type)) return true;
-  if (type === FAT) return false;
   return signatures.some((s) => {
     const [, , , mtime, ctime] = s.split(" ") as [string, string, string, string, string];
     return BigInt(ctime) > BigInt(mtime);

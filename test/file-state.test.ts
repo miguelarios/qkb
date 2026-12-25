@@ -21,6 +21,7 @@ import { ingestVault } from "../src/ingest/pipeline.js";
 const EXT4 = 0xef53;
 const FUSE = 0x65735546;
 const FAT = 0x4d44;
+const EXFAT = 0x2011bab0;
 
 // The disk under the vault: which notes were opened, what kind of file system
 // it says it is, and what it answers to a stat.
@@ -221,10 +222,10 @@ describe("skipping notes whose file did not change (#44)", () => {
   it("reads every note where ctime says no more than mtime", async () => {
     write("a.md", note(1, "one"));
     write("b.md", note(2));
-    for (const type of [FUSE, FAT]) {
+    for (const type of [FUSE, FAT, EXFAT]) {
       disk.type = type;
       // FAT on an older kernel: ctime is when the file was created.
-      disk.stat = (s) => withStat(s, { ctimeNs: type === FAT ? s.mtimeNs + 1n : s.mtimeNs });
+      disk.stat = (s) => withStat(s, { ctimeNs: type === FUSE ? s.mtimeNs : s.mtimeNs + 1n });
       await settle();
       editUnnoticed("a.md", note(1, type === FAT ? "two" : "six"));
       expect((await pass()).opened).toHaveLength(2);
