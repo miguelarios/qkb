@@ -319,4 +319,106 @@ describe("search/vector", () => {
     const results = await searchVector(conn, "topic", new Filters(), 15, candidates, provider);
     expect(results.length).toBe(nDocs); // not capped at `candidates`
   });
+
+  /** Insert documents straight into the index: `[docId, type, vectors]`. */
+  function insertDocs(docs: [string, string, number[][]][]): void {
+    const storage = new Storage(conn);
+    for (const [id, type, vectors] of docs) {
+      const chunks = vectors.map((_, i) => ({
+        index: i,
+        text: `${id} chunk ${i}`,
+        tokenCount: 4,
+      }));
+      storage.upsert(makeNote({ id, type, filePath: `${id}.md` }), id, chunks, vectors);
+    }
+  }
+
+  /** A vector `angle` radians away from the query used below. */
+  const at = (angle: number) => [Math.cos(angle), Math.sin(angle), 0, 0, 0, 0, 0, 0];
+  const atZero = Object.assign(new FakeProvider(DIM), { embedQuery: async () => at(0) });
+
+  /** Record the `k` of every KNN scan `run` makes. */
+  async function scansOf(run: () => Promise<unknown>): Promise<number[]> {
+    const ks: number[] = [];
+    const prepare = conn.prepare.bind(conn);
+    conn.prepare = ((sql: string) => {
+      const stmt = prepare(sql);
+      if (sql.includes("MATCH")) {
+        const all = stmt.all.bind(stmt);
+        stmt.all = (...args: unknown[]) => {
+          ks.push(args[1] as number);
+          return all(...args);
+        };
+      }
+      return stmt;
+    }) as typeof conn.prepare;
+    try {
+      await run();
+    } finally {
+      conn.prepare = prepare as typeof conn.prepare;
+    }
+    return ks;
+  }
+
+  const log = (chunks: number, start: number) =>
+    Array.from({ length: chunks }, (_, i) => at(start + i * 1e-5));
+  const singles = (n: number): [string, string, number[][]][] =>
+    Array.from({ length: n }, (_, i) => [`single-${i}`, "note", [at(1 + i * 0.01)]]);
+
+  it("gets past long documents in two scans, in the right order", async () => {
+    insertDocs([["log-0", "log", log(400, 0)], ["log-1", "log", log(400, 0.1)], ...singles(20)]);
+    let results: [string, number, string][] = [];
+    const scans = await scansOf(async () => {
+      results = await searchVector(conn, "q", new Filters(), 10, 5, atZero);
+    });
+    expect(results.map((r) => r[0])).toEqual([
+      "log-0",
+      "log-1",
+      ...Array.from({ length: 8 }, (_, i) => `single-${i}`),
+    ]);
+    expect(results[1]?.[2]).toBe("log-1 chunk 0"); // best chunk, not just any
+    expect(results[2]?.[1]).toBeCloseTo(Math.cos(1), 6);
+    expect(scans.length).toBe(2);
+  });
+
+  it("scans once when the filter matches no more notes than the limit", async () => {
+    insertDocs([["log-0", "log", log(300, 0)], ["log-1", "log", log(300, 0.1)], ...singles(20)]);
+    let results: [string, number, string][] = [];
+    const scans = await scansOf(async () => {
+      results = await searchVector(conn, "q", new Filters({ docType: "log" }), 10, 5, atZero);
+    });
+    expect(results.map((r) => r[0])).toEqual(["log-0", "log-1"]);
+    expect(scans.length).toBe(1);
+  });
+
+  it("works past sqlite-vec's limit of 4096 chunks per scan", async () => {
+    insertDocs([["log-0", "log", log(5000, 0)], ["log-1", "log", log(5000, 0.1)], ...singles(20)]);
+    const ids = async (filters: Filters, limit: number, candidates: number) =>
+      (await searchVector(conn, "q", filters, limit, candidates, atZero)).map((r) => r[0]);
+    const all = ["log-0", "log-1", ...singles(20).map(([id]) => id)];
+    expect(await ids(new Filters(), 10, 5)).toEqual(all.slice(0, 10));
+    expect(await ids(new Filters(), 5000, 5)).toEqual(all);
+    expect(await ids(new Filters(), 10, 5000)).toEqual(all.slice(0, 10));
+    expect(await ids(new Filters({ docType: "log" }), 10, 5)).toEqual(["log-0", "log-1"]);
+  });
+
+  it("orders tied chunks the same in a later scan as in one large scan", async () => {
+    const tied = Array.from({ length: 40 }, () => at(0.5));
+    insertDocs([
+      ["tied-0", "log", tied],
+      ["tied-1", "log", [at(0.5)]],
+      ["tied-2", "log", tied],
+      ["tied-3", "log", [at(0.5)]],
+    ]);
+    const search = async (candidates: number) =>
+      searchVector(conn, "q", new Filters(), 3, candidates, atZero);
+    const inOneScan = await search(1000);
+    expect(inOneScan.length).toBe(3);
+    let results: unknown;
+    const scans = await scansOf(async () => {
+      results = await search(1);
+    });
+    expect(results).toEqual(inOneScan);
+    expect(scans.length).toBe(2);
+  });
 });
