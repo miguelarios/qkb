@@ -302,10 +302,16 @@ export class Storage {
    * search works immediately and `qkb embed` fills vectors in later. When
    * given, vectors are written inline (one per chunk).
    *
-   * On the structural pass a chunk whose embedded text is unchanged keeps its
-   * id, and with it the vector it already has (see `storedChunks`), so an
-   * edit re-embeds only the chunks it touched. */
-  upsert(note: ParsedNote, chash: string, chunks: Chunk[], embeddings?: number[][] | null): void {
+   * With `reuseVectors` (and no `embeddings`), a chunk whose embedded text is
+   * unchanged keeps its id, and with it the vector it already has (see
+   * `storedChunks`), so an edit re-embeds only the chunks it touched. */
+  upsert(
+    note: ParsedNote,
+    chash: string,
+    chunks: Chunk[],
+    embeddings?: number[][] | null,
+    reuseVectors = false,
+  ): void {
     const vecs: (number[] | null)[] = embeddings != null ? [...embeddings] : chunks.map(() => null);
     if (vecs.length !== chunks.length) {
       throw new Error(
@@ -313,7 +319,8 @@ export class Storage {
       );
     }
     const tx = this.conn.transaction(() => {
-      const stored = embeddings != null ? new Map<string, number[]>() : this.storedChunks(note);
+      const stored =
+        reuseVectors && embeddings == null ? this.storedChunks(note) : new Map<string, number[]>();
       // The nth chunk with a given text takes over the nth stored one.
       const uses = new Map<string, number>();
       const ids = chunks.map(({ text }) => {
@@ -374,9 +381,7 @@ export class Storage {
    * in chunk order. What is embedded is `embeddingText(fields_text,
    * chunk_text)`, so none fit once the note's declared fields changed. None
    * are trusted either while an inline `--full` re-embed is unfinished: the
-   * index then mixes vectors from before and after it, and `qkb status` tells
-   * the user to run `qkb ingest --full` to replace them. Any other change of
-   * model goes through `qkb embed --full`, which empties `chunks_vec`. */
+   * index then mixes vectors from before and after it. */
   private storedChunks(note: ParsedNote): Map<string, number[]> {
     const rows = this.conn
       .prepare(
@@ -416,22 +421,36 @@ export class Storage {
       .all() as { id: number; documentId: string; chunkText: string; fieldsText: string }[];
   }
 
-  /** Insert embeddings for the given chunk ids in one transaction. Each call
-   * commits, so an interrupted `qkb embed` keeps the vectors it already
-   * wrote and a re-run resumes from `pendingChunks()`. */
-  writeVectors(rows: [number, number[]][]): void {
+  /** Insert vectors, given as (chunk_id, embedded text, vector), in one
+   * transaction. Each call commits, so an interrupted `qkb embed` keeps the
+   * vectors it already wrote and a re-run resumes from `pendingChunks()`.
+   *
+   * Another process may have re-ingested the note while the model was busy. A
+   * chunk that is gone, or whose text to embed is no longer the one given, is
+   * skipped and so stays pending. (Ids are AUTOINCREMENT: a deleted chunk's id
+   * never comes back for other content.) Returns the number written. */
+  writeVectors(rows: [number, string, number[]][]): number {
     if (rows.length === 0) {
-      return;
+      return 0;
     }
+    const current = this.conn.prepare(
+      "SELECT c.chunk_text AS chunkText, d.fields_text AS fieldsText " +
+        "FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id = ?",
+    );
     const insertVec = this.conn.prepare(
       "INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?,?)",
     );
     const tx = this.conn.transaction(() => {
-      for (const [cid, vec] of rows) {
+      let written = 0;
+      for (const [cid, text, vec] of rows) {
+        const now = current.get(cid) as { chunkText: string; fieldsText: string } | undefined;
+        if (now === undefined || embeddingText(now.fieldsText, now.chunkText) !== text) continue;
         insertVec.run(BigInt(cid), new Float32Array(vec));
+        written++;
       }
+      return written;
     });
-    tx();
+    return tx.immediate(); // reads before it writes, like upsert()
   }
 
   /** Refresh the documents row, FTS metadata columns, tags, and metadata for

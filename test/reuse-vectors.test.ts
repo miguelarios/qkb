@@ -138,11 +138,67 @@ describe("vector reuse on re-ingest", () => {
     await expectLikeFresh();
   });
 
-  it("sends nothing to the model on ingest --full when no text changed", async () => {
-    provider.texts = [];
+  it("replaces every vector on ingest --full + embed", async () => {
+    // Same model name, other vectors: a changed doc_template or new weights,
+    // which the index cannot see.
+    const next = new RecordingProvider(DIM, "v2");
+    Object.defineProperty(next, "modelName", { value: provider.modelName });
     await ingestVault(conn, cfg, { full: true });
-    await embedPending(conn, cfg, provider);
-    expect(provider.texts).toEqual([]);
+    expect(vectorCount(conn)).toBe(0);
+    expect(await embedPending(conn, cfg, next)).toBe(5);
+    expect(next.texts).toHaveLength(5);
+    await expectLikeFresh(next);
+  });
+
+  /** `embed` with batches of 2, during whose first model call `change` runs
+   * on a second connection, as another process would. */
+  async function embedDuring(change: (other: Database.Database) => Promise<unknown>) {
+    const embed = provider.embed.bind(provider);
+    let calls = 0;
+    provider.embed = async (texts) => {
+      const vectors = await embed(texts);
+      if (calls++ === 0) {
+        const other = connect(cfg.dbPath, DIM);
+        await change(other);
+        other.close();
+      }
+      return vectors;
+    };
+    const progress: [number, number][] = [];
+    const written = await embedPending(conn, cfg, provider, {
+      batchSize: 2,
+      onProgress: (done, total) => progress.push([done, total]),
+    });
+    provider.embed = embed;
+    return { written, progress };
+  }
+
+  it("stores no vector for a declared field that changed while embedding", async () => {
+    await ingestVault(conn, cfg, { full: true });
+    const { written, progress } = await embedDuring((other) => {
+      write(SECTIONS, "Bob Jones"); // same chunk ids, other text to embed
+      return ingestVault(other, cfg);
+    });
+    expect(vectorCount(conn)).toBe(0);
+    expect(written).toBe(0);
+    expect(progress).toEqual([
+      [2, 5],
+      [4, 5],
+      [5, 5],
+    ]);
+    expect(await reindex()).toHaveLength(5); // all still pending
+    await expectLikeFresh();
+  });
+
+  it("stores no vector for a chunk that went away while embedding", async () => {
+    await ingestVault(conn, cfg, { full: true });
+    const { written } = await embedDuring((other) => {
+      write([section("Intro"), ...SECTIONS.slice(1)]); // Alpha is replaced
+      return ingestVault(other, cfg);
+    });
+    expect(vectorCount(conn)).toBe(4); // no orphan
+    expect(written).toBe(4);
+    expect(await reindex()).toEqual([expect.stringContaining("Intro notes")]);
     await expectLikeFresh();
   });
 
@@ -185,7 +241,8 @@ describe("vector reuse on re-ingest", () => {
 
   it("does not reuse vectors while an inline --full re-embed is unfinished", async () => {
     new Storage(conn).markIngestInProgress();
-    await ingestVault(conn, cfg, { full: true });
+    write([section("Intro"), ...SECTIONS]);
+    await ingestVault(conn, cfg);
     expect(vectorCount(conn)).toBe(0);
   });
 

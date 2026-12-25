@@ -351,8 +351,12 @@ describe("db/storage", () => {
     expect(count(conn, "chunks_vec")).toBe(0);
 
     const embeddings = await provider.embed(pending.map(([, text]) => text));
-    const rows: [number, number[]][] = pending.map(([id], i) => [id, embeddings[i] as number[]]);
-    s.writeVectors(rows);
+    const rows = pending.map(([id, text], i): [number, string, number[]] => [
+      id,
+      text,
+      embeddings[i] as number[],
+    ]);
+    expect(s.writeVectors(rows)).toBe(chunks.length);
 
     expect(s.pendingChunks()).toEqual([]);
     expect(count(conn, "chunks_vec")).toBe(chunks.length);

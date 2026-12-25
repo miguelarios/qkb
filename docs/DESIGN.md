@@ -359,7 +359,7 @@ for md_file in walk_vault(vault_path):
             continue
         else:
             delete_derived_rows(fm["id"])  # chunks, vectors, FTS row — content changed, re-ingest
-                                           # (`qkb ingest` keeps the vectors of chunks whose embedded text is unchanged)
+                                           # (plain `qkb ingest` keeps the vectors of chunks whose embedded text is unchanged; `--full` keeps none)
 
     chunks = chunk_text(body)
     embeddings = embedding_provider.embed(chunks)

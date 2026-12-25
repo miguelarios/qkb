@@ -256,6 +256,7 @@ searched only when named, or with `--all-vaults` / `all_vaults: true`.
 | `search.fts_weights` | immediately |
 | `rerank`, `expansion` settings | immediately |
 | embedding model or provider | `qkb embed --full` |
+| `embedding.doc_template`, or new weights under the same model name | `qkb embed --full` (qkb can't detect these). `qkb ingest --full` then `qkb embed` also replaces every vector |
 | upgrading from qkb 0.5 or earlier | the index is reset automatically; run `qkb ingest && qkb embed` |
 | upgrading from 0.6.0 (result `line` numbers) | next `ingest` fills them in; nothing re-embeds |
 
