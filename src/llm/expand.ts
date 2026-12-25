@@ -13,6 +13,7 @@ import { parse } from "node:path";
 import type { Config } from "../config.js";
 import type { DownloadProgressFn } from "../embed/models.js";
 import { ensureModel } from "../embed/models.js";
+import { sharedLlama } from "../embed/runtime.js";
 import { words } from "./rerank.js";
 
 export interface QueryVariant {
@@ -103,8 +104,8 @@ export class LlamaExpander implements QueryExpander {
         undefined,
         this.onDownloadProgress,
       );
-      const { getLlama, LlamaChatSession } = await import("node-llama-cpp");
-      const llama = await getLlama();
+      const { LlamaChatSession } = await import("node-llama-cpp");
+      const llama = await sharedLlama();
       const model = await llama.loadModel({ modelPath, gpuLayers: "auto" });
       const context = await model.createContext({
         contextSize: Math.min(model.trainContextSize, EXPAND_CONTEXT_SIZE),

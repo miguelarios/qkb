@@ -14,6 +14,7 @@
 import { parse } from "node:path";
 import type { DownloadProgressFn } from "./models.js";
 import { ensureModel } from "./models.js";
+import { sharedLlama } from "./runtime.js";
 import { applyTemplate, defaultFormats, validatedTemplate } from "./templates.js";
 import type { EmbeddingProvider } from "./types.js";
 
@@ -167,8 +168,7 @@ export class LlamaProvider implements EmbeddingProvider {
       undefined,
       this._onDownloadProgress,
     );
-    const { getLlama } = await import("node-llama-cpp");
-    const llama = await getLlama();
+    const llama = await sharedLlama();
     // `gpuLayers: "auto"` (node-llama-cpp's own default — offload as many
     // layers as fit in available VRAM, computed against the model's actual
     // size). Do NOT use `-1`: that's llama-cpp-python's "offload all

@@ -12,6 +12,7 @@ import { parse } from "node:path";
 import type { Config } from "../config.js";
 import type { DownloadProgressFn } from "../embed/models.js";
 import { ensureModel } from "../embed/models.js";
+import { sharedLlama } from "../embed/runtime.js";
 
 export interface Reranker {
   /** Relevance of each doc to `query`, in [0, 1], same order as `docs`. */
@@ -80,8 +81,7 @@ export class LlamaReranker implements Reranker {
         undefined,
         this.onDownloadProgress,
       );
-      const { getLlama } = await import("node-llama-cpp");
-      const llama = await getLlama();
+      const llama = await sharedLlama();
       const model = await llama.loadModel({ modelPath, gpuLayers: "auto" });
       const ctx = await model.createRankingContext({
         contextSize: Math.min(model.trainContextSize, RERANK_CONTEXT_SIZE),
