@@ -9,7 +9,6 @@
  * The server is never required: anything but a vector from the same qkb
  * version, model and settings means one warning and the local model.
  */
-import type { ClientRequest } from "node:http";
 import type { Config } from "../config.js";
 import { readVersion } from "../version.js";
 import type { EmbeddingProvider } from "./types.js";
@@ -132,21 +131,15 @@ async function postQuery(
     url.protocol === "https:" ? await import("node:https") : await import("node:http");
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({ query, embedding });
-    let req: ClientRequest | undefined;
-    const giveUpAfter = (ms: number, what: string) =>
-      setTimeout(() => {
-        reject(new Error(`${what} within ${ms} ms`));
-        req?.destroy();
-      }, ms);
-    const connecting = giveUpAfter(opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS, "no connection");
-    const answering = giveUpAfter(opts.answerTimeoutMs ?? ANSWER_TIMEOUT_MS, "no answer");
     const fail = (e: Error) => {
       clearTimeout(connecting);
       clearTimeout(answering);
       reject(e);
-      req?.destroy();
+      req.destroy();
     };
-    req = request(
+    // Before the timers: it throws on a URL it cannot use (`user:%zz@`), and
+    // they would then hold the process open.
+    const req = request(
       url,
       {
         method: "POST",
@@ -176,6 +169,13 @@ async function postQuery(
         });
       },
     );
+    const giveUpAfter = (ms: number, what: string) =>
+      setTimeout(() => {
+        reject(new Error(`${what} within ${ms} ms`));
+        req.destroy();
+      }, ms);
+    const connecting = giveUpAfter(opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS, "no connection");
+    const answering = giveUpAfter(opts.answerTimeoutMs ?? ANSWER_TIMEOUT_MS, "no answer");
     req.on("socket", (socket) => socket.once("connect", () => clearTimeout(connecting)));
     req.on("error", (e: NodeJS.ErrnoException) => fail(new Error(e.code ?? e.message)));
     req.end(body);

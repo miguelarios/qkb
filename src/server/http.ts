@@ -28,7 +28,7 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { Storage } from "../db/storage.js";
 import { embeddingIdentity, MAX_EMBED_BODY_BYTES } from "../embed/server.js";
-import { createMcpServer, type QkbContext } from "./mcp.js";
+import { createMcpServer, makeLock, type QkbContext } from "./mcp.js";
 
 /** Largest JSON-RPC request body accepted. qkb requests are tiny. */
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -63,6 +63,7 @@ function jsonRpcError(res: ServerResponse, status: number, code: number, message
  * caller's differs, only the server's is returned and no model is loaded. */
 async function handleEmbed(
   ctx: QkbContext,
+  inTurn: ReturnType<typeof makeLock>,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -91,9 +92,13 @@ async function handleEmbed(
   const theirs = body.embedding;
   const embedding = embeddingIdentity(ctx.cfg, ctx.provider);
   const same = Object.entries(embedding).every(([k, v]) => theirs[k] === v);
+  const query = body.query;
   // The provider runs one call at a time itself, so this needs no ctx.withLock
-  // (it touches no index) and does not wait for a running search.
-  const vector = same ? await ctx.provider.embedQuery(body.query) : undefined;
+  // (it touches no index) and does not wait for a running search. Queries wait
+  // for each other here, so that one whose client gave up is never embedded.
+  const vector = same
+    ? await inTurn(() => (req.socket.destroyed ? undefined : ctx.provider.embedQuery(query)))
+    : undefined;
   sendJson(res, 200, { embedding, vector });
 }
 
@@ -123,6 +128,8 @@ export async function startHttpServer(
   });
   const handleMcp = toNodeHandler(mcp, { onerror: logError, maxRequestBodySize: MAX_BODY_BYTES });
 
+  const embedInTurn = makeLock();
+
   const server = createServer((req, res) => {
     void (async () => {
       try {
@@ -138,7 +145,7 @@ export async function startHttpServer(
           return;
         }
         if (path === "/embed" && req.method === "POST") {
-          await handleEmbed(ctx, req, res);
+          await handleEmbed(ctx, embedInTurn, req, res);
           return;
         }
         if (path !== "/mcp") {

@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type RequestListener, type Server } from "node:http";
+import { createServer, type RequestListener, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -186,6 +186,67 @@ describe("embedding.server_url", () => {
     expect(local.queries).toBe(1);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).not.toContain("secret");
+  });
+
+  it("leaves no timer behind when the URL's credentials cannot be decoded", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { localQueries, warnings } = await ask("http://user:%zz@127.0.0.1:1");
+      expect(localQueries).toBe(2);
+      expect(warnings).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0); // it would delay the process's exit
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("POST /embed does not embed for a client that left before its turn", async () => {
+    const identity = (await (
+      await fetch(`${http.url}/embed`, {
+        method: "POST",
+        body: JSON.stringify({ query: "x", embedding: {} }),
+      })
+    ).json()) as { embedding: Record<string, unknown> };
+    const embedded: string[] = [];
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    ctx.provider.embedQuery = async (q) => {
+      embedded.push(q);
+      await held;
+      return new Array(8).fill(0.5);
+    };
+    let gone = 0;
+    http.server.on("connection", (socket) => socket.on("close", () => gone++));
+    const post = (query: string) => {
+      const req = request(`${http.url}/embed`, { method: "POST", agent: false });
+      const status = new Promise<number | undefined>((resolve) => {
+        req.on("response", (res) => resolve(res.resume().statusCode));
+        req.on("error", () => resolve(undefined));
+      });
+      req.end(JSON.stringify({ query, embedding: identity.embedding }));
+      return { req, status };
+    };
+    const arrived = (n: number) => vi.waitFor(() => expect(requests).toBe(n));
+    let requests = 0;
+    http.server.on("request", (req) => req.on("end", () => requests++));
+
+    const first = post("first");
+    await vi.waitFor(() => expect(embedded).toEqual(["first"]));
+    const left = post("left");
+    await arrived(2);
+    const last = post("last");
+    await arrived(3);
+    left.req.destroy();
+    await vi.waitFor(() => expect(gone).toBe(1));
+    release();
+    expect(await Promise.all([first.status, left.status, last.status])).toEqual([
+      200,
+      undefined,
+      200,
+    ]);
+    expect(embedded).toEqual(["first", "last"]);
   });
 
   it("POST /embed keeps the Origin check, bounds its input and rejects junk", async () => {
