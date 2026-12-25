@@ -249,6 +249,7 @@ searched only when named, or with `--all-vaults` / `all_vaults: true`.
 
 | Change | Takes effect |
 |---|---|
+| edit a note's text | next `ingest`; only the chunks whose text changed re-embed on the next `embed` |
 | declare a field, or edit a declared value in a note | next `ingest`; the affected notes re-embed on the next `embed` |
 | mark a field `siblings: true` | related notes: immediately. Ranking weight: next `ingest` |
 | a description | immediately (next MCP server start for agents) |

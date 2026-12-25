@@ -300,7 +300,11 @@ export class Storage {
    * transaction. When `embeddings` is omitted/null the chunks are stored
    * WITHOUT vectors — the structural-only `qkb ingest` pass, so keyword/BM25
    * search works immediately and `qkb embed` fills vectors in later. When
-   * given, vectors are written inline (one per chunk). */
+   * given, vectors are written inline (one per chunk).
+   *
+   * On the structural pass a chunk whose embedded text is unchanged keeps its
+   * id, and with it the vector it already has (see `storedChunks`), so an
+   * edit re-embeds only the chunks it touched. */
   upsert(note: ParsedNote, chash: string, chunks: Chunk[], embeddings?: number[][] | null): void {
     const vecs: (number[] | null)[] = embeddings != null ? [...embeddings] : chunks.map(() => null);
     if (vecs.length !== chunks.length) {
@@ -309,13 +313,21 @@ export class Storage {
       );
     }
     const tx = this.conn.transaction(() => {
-      this.deleteChunks(note.id);
+      const stored = embeddings != null ? new Map<string, number[]>() : this.storedChunks(note);
+      // The nth chunk with a given text takes over the nth stored one.
+      const uses = new Map<string, number>();
+      const ids = chunks.map(({ text }) => {
+        const n = uses.get(text) ?? 0;
+        uses.set(text, n + 1);
+        return stored.get(text)?.[n] ?? null;
+      });
+      this.deleteChunks(note.id, new Set(ids));
       this.writeDocRow(note, chash);
       this.writeFtsRow(note);
       this.writeTagsAndMetadata(note, metadataHash(note, this.vaultName));
       const insertChunk = this.conn.prepare(
-        "INSERT INTO chunks (document_id, chunk_index, chunk_text, token_count, start_line, end_line) " +
-          "VALUES (?,?,?,?,?,?)",
+        "INSERT INTO chunks (id, document_id, chunk_index, chunk_text, token_count, start_line, end_line) " +
+          "VALUES (?,?,?,?,?,?,?)",
       );
       const insertVec = this.conn.prepare(
         "INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?,?)",
@@ -324,6 +336,7 @@ export class Storage {
         const chunk = chunks[i] as Chunk;
         const vec = vecs[i] as number[] | null;
         const cur = insertChunk.run(
+          ids[i], // null: a new id
           note.id,
           chunk.index,
           chunk.text,
@@ -337,10 +350,49 @@ export class Storage {
           // number bind (better-sqlite3 binds it as REAL). See
           // src/db/schema.ts connect() docstring.
           insertVec.run(BigInt(cur.lastInsertRowid as number), new Float32Array(vec));
+        } else if (ids[i] === null) {
+          // One more copy of a text the note already had: copy its vector.
+          const twin = stored.get(chunk.text)?.[0];
+          if (twin !== undefined) {
+            this.conn
+              .prepare(
+                "INSERT INTO chunks_vec (chunk_id, embedding) " +
+                  "SELECT ?, embedding FROM chunks_vec WHERE chunk_id = ?",
+              )
+              .run(BigInt(cur.lastInsertRowid), BigInt(twin));
+          }
         }
       }
     });
-    tx();
+    // Takes the write lock up front: the transaction reads before it writes,
+    // and SQLite fails such a transaction at once, without waiting out
+    // busy_timeout, if another process committed in between.
+    tx.immediate();
+  }
+
+  /** Ids of the note's stored chunks whose vectors still fit, by chunk text,
+   * in chunk order. What is embedded is `embeddingText(fields_text,
+   * chunk_text)`, so none fit once the note's declared fields changed. None
+   * are trusted either while an inline `--full` re-embed is unfinished: the
+   * index then mixes vectors from before and after it, and `qkb status` tells
+   * the user to run `qkb ingest --full` to replace them. Any other change of
+   * model goes through `qkb embed --full`, which empties `chunks_vec`. */
+  private storedChunks(note: ParsedNote): Map<string, number[]> {
+    const rows = this.conn
+      .prepare(
+        "SELECT c.id AS id, c.chunk_text AS text FROM chunks c " +
+          "JOIN documents d ON d.id = c.document_id " +
+          "WHERE c.document_id = ? AND d.fields_text = ? ORDER BY c.chunk_index",
+      )
+      .all(note.id, renderFields(note.fields ?? {})) as { id: number; text: string }[];
+    const byText = new Map<string, number[]>();
+    if (rows.length === 0 || this.isIngestInProgress()) return byText;
+    for (const { id, text } of rows) {
+      const ids = byText.get(text);
+      if (ids) ids.push(id);
+      else byText.set(text, [id]);
+    }
+    return byText;
   }
 
   /** (chunk_id, text to embed) for chunks that don't have a vector yet —
@@ -460,18 +512,21 @@ export class Storage {
       .all() as { vault: string; documents: number }[];
   }
 
-  private deleteChunks(docId: string): void {
+  /** Delete a document's chunks and their vectors, except the vectors of
+   * `keepVectors`: chunk ids the caller is about to insert again. */
+  private deleteChunks(docId: string, keepVectors: Set<number | null> = new Set()): void {
     const ids = (
       this.conn.prepare("SELECT id FROM chunks WHERE document_id = ?").all(docId) as {
         id: number;
       }[]
     ).map((r) => r.id);
     if (ids.length > 0) {
-      const marks = placeholders(ids.length);
+      const gone = ids.filter((id) => !keepVectors.has(id));
+      const marks = placeholders(gone.length);
       // BigInt binds — see the note in upsert() above.
       this.conn
         .prepare(`DELETE FROM chunks_vec WHERE chunk_id IN (${marks})`)
-        .run(...ids.map((id) => BigInt(id)));
+        .run(...gone.map((id) => BigInt(id)));
       this.conn.prepare("DELETE FROM chunks WHERE document_id = ?").run(docId);
     }
   }
