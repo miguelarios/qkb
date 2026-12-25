@@ -326,6 +326,38 @@ function toStringList(value: unknown): string[] {
   return items.map((t) => t.trim()).filter((t) => t.length > 0);
 }
 
+/** The text of an ATX heading line, or null when it isn't one: same result as
+ * `/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/`, whose overlapping repeats take cubic
+ * time on a heading with a long run of spaces inside it. */
+function headingText(line: string): string | null {
+  const open = /^\s{0,3}#{1,6}\s/.exec(line);
+  if (!open) return null;
+  const rest = line.slice(open[0].length);
+  const text = rest.trimStart();
+  // Only whitespace after the `#`s: the regex kept its last non-newline char.
+  if (!text) return rest.replace(/[\r\u2028\u2029]/g, "").at(-1) ?? null;
+  let end = text.trimEnd().length;
+  while (text[end - 1] === "#") end--;
+  // Nothing but closing `#`s: the regex kept the first.
+  const heading = text.slice(0, end).trimEnd() || "#";
+  return /[\r\u2028\u2029]/.test(heading) ? null : heading;
+}
+
+/** Contents of every `[[...]]` on a line, as `/\[\[([^\]\n]+?)\]\]/g` finds
+ * them, without that regex's rescan of the line from every unclosed `[[`. */
+function* bracketLinks(line: string): Generator<string> {
+  let from = 0;
+  while (true) {
+    const open = line.indexOf("[[", from);
+    const close = open === -1 ? -1 : line.indexOf("]", open + 2);
+    if (close === -1) return;
+    // A link can't contain `]`, so every `[[` before this one ends here too.
+    const closed = close > open + 2 && line[close + 1] === "]";
+    if (closed) yield line.slice(open + 2, close);
+    from = close + (closed ? 2 : 1);
+  }
+}
+
 /** Text of every ATX heading (`#` … `######`) outside fenced code blocks.
  * Headings are short, deliberate summaries of what follows, so they rank
  * above body text (#34). */
@@ -341,8 +373,8 @@ export function extractHeadings(body: string): string[] {
       continue;
     }
     if (fence !== null) continue;
-    const h = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
-    if (h) out.push(h[1] as string);
+    const h = headingText(line);
+    if (h !== null) out.push(h);
   }
   return out;
 }
@@ -363,8 +395,8 @@ export function extractWikilinks(body: string): string[] {
       continue;
     }
     if (fence !== null) continue;
-    for (const m of line.matchAll(/!?\[\[([^\]\n]+?)\]\]/g)) {
-      const target = (m[1] as string).split("|")[0]?.split("#")[0]?.trim() ?? "";
+    for (const link of bracketLinks(line)) {
+      const target = link.split("|")[0]?.split("#")[0]?.trim() ?? "";
       if (target) seen.add(target);
     }
   }
