@@ -17,7 +17,7 @@ import type { QueryExpander, QueryVariant } from "../llm/expand.js";
 import { blendScore, type Reranker, words } from "../llm/rerank.js";
 import { hasMatchMarkers } from "./bm25.js";
 import { SearchValidationError } from "./errors.js";
-import { Filters } from "./filters.js";
+import { buildFilterClause, Filters } from "./filters.js";
 import { type RankedResult, search as runSearch } from "./hybrid.js";
 import { type HydratedResult, hydrate } from "./hydrate.js";
 
@@ -81,6 +81,7 @@ export function resolveVaultScope(cfg: Config, filters: Filters): Filters {
  *   silently becoming "unbounded" (SQLite `LIMIT -1`) or "10".
  * - a named vault isn't configured, or names are combined with `allVaults`
  *   (`resolveVaultScope`, which also applies the default vault scope).
+ * - a filter is malformed (`buildFilterClause`), such as an unparseable date.
  * - for vector-using tiers, `chunks_vec` was built at a different embedding
  *   dimension than `cfg` now expects (Python finding 5 — a friendly error
  *   instead of sqlite-vec's raw dimension error). bm25 never touches
@@ -119,6 +120,7 @@ export async function executeSearch(
     }
   }
   const scoped = resolveVaultScope(cfg, filters);
+  buildFilterClause(scoped); // Throws on a bad filter before any model runs.
   const warn = extras.onWarning ?? (() => {});
   let variants: QueryVariant[] = [];
   if (extras.expander && tier === "hybrid") {

@@ -348,6 +348,15 @@ describe("concurrent tool calls", () => {
     expect(ranking.seen.active).toBe(0);
   });
 
+  it("names a bad filter even when the embedder is down", async () => {
+    const embed = vi
+      .spyOn(FakeProvider.prototype, "embedQuery")
+      .mockRejectedValue(new Error("connection refused"));
+    const out = await call(client, "search", { query: "traefik", date_from: "notadate" });
+    expect(out.error).toContain("date_from: unparseable date");
+    expect(embed).not.toHaveBeenCalled();
+  });
+
   it("still answers a search that was waiting when a full rebuild started", async () => {
     const model = hold(embedder, "embedQuery");
     const slow = call(client, "search", { query: "traefik" });

@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Config, loadConfig } from "../src/config.js";
 import { connect } from "../src/db/schema.js";
 import { contentHash, Storage } from "../src/db/storage.js";
@@ -145,6 +145,27 @@ describe("search/service executeSearch", () => {
       "bm25",
     );
     expect(results.length).toBe(1);
+  });
+
+  it.each([
+    ["an unparseable date", { dateFrom: "notadate" }, /date_from: unparseable date/],
+    ["an empty context", { context: " " }, /context filter is empty/],
+  ])("%s is rejected before any model runs", async (_name, filter, message) => {
+    cfg.embeddingDim = DIM; // keep the dimension guard out of this test's way
+    await ingestOne(conn, provider, makeNote());
+    const down = vi.fn(async () => {
+      throw new Error("connection refused");
+    });
+    const broken = { modelName: "fake", dimension: DIM, embed: down, embedQuery: down };
+    for (const tier of ["bm25", "vector", "hybrid"]) {
+      await expect(
+        executeSearch(conn, cfg, broken, "traefik", new Filters(filter), null, tier, {
+          expander: { modelName: "fake", expand: down, close: async () => {} },
+          reranker: { modelName: "fake", rank: down, close: async () => {} },
+        }),
+      ).rejects.toThrow(message);
+    }
+    expect(down).not.toHaveBeenCalled();
   });
 
   it("ingest-in-progress blocks every tier until cleared (ports test_ingest_in_progress_blocks_every_tier)", async () => {
