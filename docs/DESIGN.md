@@ -422,7 +422,7 @@ interface EmbeddingProvider {
 }
 ```
 
-The MCP server runs one provider call at a time. While `--watch` works through a backlog, a search's query goes ahead of waiting documents, which are embedded in slices of `batchSize` (`llama`: 1; `ollama`, `openai`: 32), so a search waits for at most the slice in progress plus any queries before it. After 8 queries in a row, waiting documents get one slice, so constant searching slows the backlog but never stops it.
+The MCP server runs one provider call at a time. While `--watch` works through a backlog, a search's query goes ahead of waiting documents, which are embedded in slices of `batchSize` (`llama`: 1; `ollama`, `openai`: 32), so each query embedding waits for at most the slice in progress plus any queries before it (a search with query expansion embeds several). After 8 queries in a row, waiting documents get one slice, so constant searching slows the backlog but never stops it.
 
 | Provider (`embedding.provider`) | Class | Notes |
 |---|---|---|
