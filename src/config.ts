@@ -13,6 +13,9 @@ export interface Config {
   embeddingModel: string;
   embeddingDim: number;
   ollamaHost: string;
+  /** Base URL of a running `qkb mcp --http` that CLI searches ask for the
+   * query's vector instead of loading the model. Null = never ask. */
+  serverUrl: string | null;
   embeddingDocTemplate: string | null;
   embeddingQueryTemplate: string | null;
   localGgufRepo: string;
@@ -228,6 +231,7 @@ const FILE_MAP: FileEntry[] = [
   ["embedding", "model", "embeddingModel", str],
   ["embedding", "dimension", "embeddingDim", num],
   ["embedding", "ollama_host", "ollamaHost", str],
+  ["embedding", "server_url", "serverUrl", optStr],
   ["embedding", "doc_template", "embeddingDocTemplate", optStr],
   ["embedding", "query_template", "embeddingQueryTemplate", optStr],
   ["embedding", "local_gguf_repo", "localGgufRepo", str],
@@ -341,6 +345,7 @@ const ENV_MAP: EnvEntry[] = [
   ["QKB_EMBEDDING_MODEL", "embeddingModel", (v) => String(v)],
   ["QKB_EMBEDDING_DIM", "embeddingDim", (v) => Number(v)],
   ["QKB_OLLAMA_HOST", "ollamaHost", (v) => String(v)],
+  ["QKB_SERVER_URL", "serverUrl", (v) => (v ? String(v) : null)],
   ["QKB_EMBEDDING_DOC_TEMPLATE", "embeddingDocTemplate", (v) => (v ? String(v) : null)],
   ["QKB_EMBEDDING_QUERY_TEMPLATE", "embeddingQueryTemplate", (v) => (v ? String(v) : null)],
   ["QKB_LOCAL_GGUF_REPO", "localGgufRepo", (v) => String(v)],
@@ -378,6 +383,7 @@ export function loadConfig(
     embeddingModel: "embeddinggemma-300M-Q8_0",
     embeddingDim: 768,
     ollamaHost: "http://localhost:11434",
+    serverUrl: null,
     embeddingDocTemplate: null,
     embeddingQueryTemplate: null,
     localGgufRepo: "ggml-org/embeddinggemma-300M-GGUF",

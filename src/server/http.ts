@@ -11,7 +11,8 @@
  * with a one-message SSE stream (`text/event-stream`), which those clients
  * must accept anyway.
  *
- * Also serves `GET /health` for container probes.
+ * Also serves `GET /health` for container probes, and `POST /embed`, which
+ * embeds one search query for a CLI on the same model (src/embed/server.ts).
  *
  * DNS-rebinding guard: a browser page on some other site can make requests
  * to a server bound on localhost. Requests that carry an `Origin` header
@@ -21,11 +22,12 @@
  * send no `Origin` and are unaffected.
  */
 
-import { createServer, type Server, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { Storage } from "../db/storage.js";
+import { embeddingIdentity, MAX_EMBED_BODY_BYTES } from "../embed/server.js";
 import { createMcpServer, type QkbContext } from "./mcp.js";
 
 /** Largest JSON-RPC request body accepted. qkb requests are tiny. */
@@ -54,6 +56,45 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 
 function jsonRpcError(res: ServerResponse, status: number, code: number, message: string): void {
   sendJson(res, status, { jsonrpc: "2.0", error: { code, message }, id: null });
+}
+
+/** `POST /embed`: `{query, embedding}` -> `{embedding, vector}`, where
+ * `embedding` says what makes the vectors (`embeddingIdentity`). When the
+ * caller's differs, only the server's is returned and no model is loaded. */
+async function handleEmbed(
+  ctx: QkbContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  // destroyOnReturn would close the socket before the 413 is sent.
+  for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > MAX_EMBED_BODY_BYTES) {
+      res.setHeader("connection", "close");
+      sendJson(res, 413, { error: "query too long" });
+      return;
+    }
+    chunks.push(chunk);
+  }
+  let body: { query?: unknown; embedding?: Record<string, unknown> } | null = null;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+  } catch {
+    // answered below
+  }
+  if (typeof body?.query !== "string" || !body.embedding || typeof body.embedding !== "object") {
+    sendJson(res, 400, { error: "expected {query, embedding}" });
+    return;
+  }
+  const theirs = body.embedding;
+  const embedding = embeddingIdentity(ctx.cfg, ctx.provider);
+  const same = Object.entries(embedding).every(([k, v]) => theirs[k] === v);
+  // The provider runs one call at a time itself, so this needs no ctx.withLock
+  // (it touches no index) and does not wait for a running search.
+  const vector = same ? await ctx.provider.embedQuery(body.query) : undefined;
+  sendJson(res, 200, { embedding, vector });
 }
 
 export interface HttpServerOptions {
@@ -94,6 +135,10 @@ export async function startHttpServer(
         if (path === "/health" && req.method === "GET") {
           const documents = await ctx.withLock(() => new Storage(ctx.conn).stats().documents);
           sendJson(res, 200, { status: "ok", documents });
+          return;
+        }
+        if (path === "/embed" && req.method === "POST") {
+          await handleEmbed(ctx, req, res);
           return;
         }
         if (path !== "/mcp") {
