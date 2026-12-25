@@ -15,6 +15,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
 import type { Llama, LlamaModel } from "node-llama-cpp";
+import { sharedLlama } from "./runtime.js";
 
 export function ggufUrl(repo: string, filename: string): string {
   return `https://huggingface.co/${repo}/resolve/main/${filename}`;
@@ -129,8 +130,7 @@ export function loadGguf<T>(
   setup: (model: LlamaModel, llama: Llama) => Promise<T>,
 ): Promise<T> {
   const load = lastLoad.then(async () => {
-    const { getLlama } = await import("node-llama-cpp");
-    const llama = await getLlama();
+    const llama = await sharedLlama();
     // `gpuLayers: "auto"` (node-llama-cpp's own default — offload as many
     // layers as fit in available VRAM, computed against the model's actual
     // size). Do NOT use `-1`: that's llama-cpp-python's "offload all
