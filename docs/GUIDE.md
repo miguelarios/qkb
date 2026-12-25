@@ -259,7 +259,8 @@ searched only when named, or with `--all-vaults` / `all_vaults: true`.
 | upgrading from 0.6.0 (result `line` numbers) | next `ingest` fills them in; nothing re-embeds |
 
 With `qkb mcp --watch` or `qkb watch` running, the `ingest` and `embed` steps
-happen on their own.
+happen on their own, usually seconds after a change (`watch.events`) and at the
+latest every `watch.interval` seconds.
 
 ## Merging separate databases
 

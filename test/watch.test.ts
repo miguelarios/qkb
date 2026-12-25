@@ -6,7 +6,8 @@ import { type Config, loadConfig } from "../src/config.js";
 import { connect } from "../src/db/schema.js";
 import { Storage } from "../src/db/storage.js";
 import { FakeProvider } from "../src/embed/fake.js";
-import { describeRun, reindexOnce, startWatch } from "../src/ingest/watch.js";
+import type { WatchChanges } from "../src/ingest/changes.js";
+import { describeRun, eventPassAt, reindexOnce, startWatch } from "../src/ingest/watch.js";
 import { Filters } from "../src/search/filters.js";
 import { executeSearch } from "../src/search/service.js";
 
@@ -209,5 +210,152 @@ describe("watch loop", () => {
     expect(next.stats.deindexed).toBe(1);
     expect(new Storage(conn).pendingChunks()).toEqual([]);
     conn.close();
+  });
+});
+
+describe("filesystem events", () => {
+  let tmpPath: string;
+  let cfg: Config;
+  let conn: ReturnType<typeof connect>;
+  let fire: () => void; // what the watcher calls when a file changes
+  let source: { refresh: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> };
+  const watchChanges: WatchChanges = (_roots, onChange) => {
+    fire = onChange;
+    return source as unknown as ReturnType<WatchChanges>;
+  };
+  /** Move the clock, then let a pass that became due run to its end (it
+   * needs event loop turns, which stay real). */
+  const advance = async (ms: number): Promise<void> => {
+    await vi.advanceTimersByTimeAsync(ms);
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    tmpPath = mkdtempSync(join(tmpdir(), "qkb-events-"));
+    cfg = makeCfg(tmpPath);
+    writeNote(cfg, "a.md", ID1, "Renewing traefik certificates.");
+    conn = connect(cfg.dbPath, cfg.embeddingDim);
+    source = { refresh: vi.fn(), close: vi.fn() };
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    conn.close();
+    rmSync(tmpPath, { recursive: true, force: true });
+  });
+
+  it("a pass is due when events settle, but not too soon after the previous one", () => {
+    const idle = { end: -1e9, took: 100 };
+    expect(eventPassAt({ first: 0, last: 0 }, idle)).toBe(3_000);
+    expect(eventPassAt({ first: 0, last: 40_000 }, idle)).toBe(43_000);
+    expect(eventPassAt({ first: 0, last: 59_000 }, idle)).toBe(60_000); // never settled
+    expect(eventPassAt({ first: 0, last: 0 }, { end: 0, took: 100 })).toBe(15_000);
+    expect(eventPassAt({ first: 0, last: 0 }, { end: 0, took: 2_000 })).toBe(40_000);
+  });
+
+  it("an edit is indexed seconds later, and the timer goes on from there", async () => {
+    const updated: number[] = [];
+    const watcher = startWatch(conn, cfg, null, {
+      intervalSec: 300,
+      watchChanges,
+      onRun: (r) => updated.push(r.stats.updated),
+    });
+    await advance(100_000);
+    expect(updated).toEqual([0]);
+
+    writeNote(cfg, "a.md", ID1, "Now with DNS challenge.");
+    fire();
+    await advance(2_000);
+    fire(); // still being written
+    await advance(2_999);
+    expect(updated).toEqual([0]);
+    await advance(1);
+    expect(updated).toEqual([0, 1]);
+
+    expect(source.refresh).not.toHaveBeenCalled();
+    await advance(299_999);
+    expect(updated).toEqual([0, 1]);
+    await advance(1);
+    expect(updated).toEqual([0, 1, 0]);
+    expect(source.refresh).toHaveBeenCalledTimes(1); // watchers heal on the timer
+    await watcher.stop();
+  });
+
+  it("writes that never pause are indexed once a minute", async () => {
+    let runs = 0;
+    const watcher = startWatch(conn, cfg, null, {
+      intervalSec: 300,
+      watchChanges,
+      onRun: () => runs++,
+    });
+    await advance(20_000);
+    for (let s = 0; s < 240; s += 2) {
+      fire();
+      await advance(2_000);
+    }
+    expect(runs).toBe(1 + 4); // on start, then 4 in 4 minutes
+    await watcher.stop();
+  });
+
+  it("a change during a pass gets its own pass, after a pause of 20 times the last one", async () => {
+    let runs = 0;
+    const watcher = startWatch(conn, cfg, null, {
+      intervalSec: 300,
+      watchChanges,
+      onRun: () => {
+        if (++runs > 1) return;
+        fire();
+        vi.advanceTimersByTime(5_000); // the pass takes this long
+      },
+    });
+    await advance(99_999);
+    expect(runs).toBe(1);
+    await advance(1);
+    expect(runs).toBe(2);
+    await watcher.stop();
+  });
+
+  it("while passes fail, events do not retry them more often than the timer", async () => {
+    const provider = new FakeProvider(cfg.embeddingDim);
+    const embed = vi.spyOn(provider, "embed").mockRejectedValue(new Error("connection refused"));
+    let runs = 0;
+    let errors = 0;
+    const watcher = startWatch(conn, cfg, provider, {
+      intervalSec: 300,
+      watchChanges,
+      onRun: () => runs++,
+      onError: () => errors++,
+    });
+    await advance(0);
+    for (let s = 0; s < 280; s += 10) {
+      fire();
+      await advance(10_000);
+    }
+    expect(errors).toBe(1);
+    embed.mockRestore();
+    await advance(20_000); // the timer's pass works again
+    expect([runs, errors]).toEqual([1, 1]);
+    fire();
+    await advance(15_000);
+    expect(runs).toBe(2);
+    await watcher.stop();
+  });
+
+  it("stop() closes the watcher and drops a pass that was due", async () => {
+    let runs = 0;
+    const watcher = startWatch(conn, cfg, null, {
+      intervalSec: 300,
+      watchChanges,
+      onRun: () => runs++,
+    });
+    await advance(20_000);
+    fire();
+    await watcher.stop();
+    fire();
+    expect(source.close).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    await advance(600_000);
+    expect(runs).toBe(1);
   });
 });
