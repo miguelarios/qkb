@@ -13,7 +13,7 @@ import { parse } from "node:path";
 import type { Config } from "../config.js";
 import type { DownloadProgressFn } from "../embed/models.js";
 import { ensureModel, loadGguf } from "../embed/models.js";
-import { fitThreads, withAllThreads } from "../embed/runtime.js";
+import { evaluate, fitThreads, withAllThreads } from "../embed/runtime.js";
 import { words } from "./rerank.js";
 
 export interface QueryVariant {
@@ -133,16 +133,17 @@ export class LlamaExpander implements QueryExpander {
     const { session, grammar } = await this.load();
     // Each expansion is independent: no chat history carries over.
     session.resetChatHistory();
-    fitThreads();
-    const output = await session.prompt(`/no_think Expand this search query: ${query}`, {
-      grammar,
-      temperature: 0.7,
-      topK: 20,
-      topP: 0.8,
-      repeatPenalty: { lastTokens: 64, presencePenalty: 0.5 },
-      maxTokens: 600,
-      onToken: fitThreads,
-    });
+    const output = await evaluate(() =>
+      session.prompt(`/no_think Expand this search query: ${query}`, {
+        grammar,
+        temperature: 0.7,
+        topK: 20,
+        topP: 0.8,
+        repeatPenalty: { lastTokens: 64, presencePenalty: 0.5 },
+        maxTokens: 600,
+        onToken: fitThreads,
+      }),
+    );
     return parseVariants(query, output, this.maxVariants);
   }
 

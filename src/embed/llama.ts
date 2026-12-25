@@ -15,7 +15,7 @@ import { parse } from "node:path";
 import type { LlamaModel } from "node-llama-cpp";
 import type { DownloadProgressFn } from "./models.js";
 import { ensureModel, loadGguf } from "./models.js";
-import { fitThreads, withAllThreads } from "./runtime.js";
+import { evaluate, withAllThreads } from "./runtime.js";
 import { applyTemplate, defaultFormats, validatedTemplate } from "./templates.js";
 import type { EmbeddingProvider } from "./types.js";
 
@@ -202,10 +202,7 @@ export class LlamaProvider implements EmbeddingProvider {
       contextSize,
       tokenize: (text) => model.tokenize(text),
       detokenize: (tokens) => model.detokenize(tokens as Parameters<typeof model.detokenize>[0]),
-      getEmbeddingFor: (input) => {
-        fitThreads();
-        return embeddingContext.getEmbeddingFor(input);
-      },
+      getEmbeddingFor: (input) => evaluate(() => embeddingContext.getEmbeddingFor(input)),
       dispose: () => embeddingContext.dispose(),
     };
   }

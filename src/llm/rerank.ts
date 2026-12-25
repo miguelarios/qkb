@@ -12,7 +12,7 @@ import { parse } from "node:path";
 import type { Config } from "../config.js";
 import type { DownloadProgressFn } from "../embed/models.js";
 import { ensureModel, loadGguf } from "../embed/models.js";
-import { fitThreads, withAllThreads } from "../embed/runtime.js";
+import { evaluate, rerankThreads, withAllThreads } from "../embed/runtime.js";
 
 export interface Reranker {
   /** Relevance of each doc to `query`, in [0, 1], same order as `docs`. */
@@ -85,6 +85,7 @@ export class LlamaReranker implements Reranker {
         const ctx = await withAllThreads(() =>
           model.createRankingContext({
             contextSize: Math.min(model.trainContextSize, RERANK_CONTEXT_SIZE),
+            threads: rerankThreads(),
           }),
         );
         return { ctx, model: model as unknown as ModelLike };
@@ -111,8 +112,7 @@ export class LlamaReranker implements Reranker {
     // Identical passages (duplicated notes, templates) are scored once.
     const byText = new Map<string, number>();
     for (const t of new Set(fitted)) {
-      fitThreads();
-      byText.set(t, await ctx.rank(query, t));
+      byText.set(t, await evaluate(() => ctx.rank(query, t)));
     }
     return fitted.map((t) => byText.get(t) ?? 0);
   }
