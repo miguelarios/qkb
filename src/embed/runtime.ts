@@ -1,4 +1,4 @@
-import { availableParallelism } from "node:os";
+import { availableParallelism, cpus } from "node:os";
 import type { Llama } from "node-llama-cpp";
 
 let shared: Promise<Llama> | undefined;
@@ -15,9 +15,13 @@ let shared: Promise<Llama> | undefined;
  * each other at every step, so with a thread on every core, any other busy
  * process stalls all of them (10x and more). The price is about a fifth of
  * the embedding throughput on an otherwise idle 4-core machine.
- * `availableParallelism()` also respects CPU pinning, which node-llama-cpp's
- * own default does not. That default stays the upper limit, and GPU builds
- * (no limit) are left alone.
+ *
+ * When this process was given only some of the machine's CPUs (pinning, a
+ * container limit), it uses all of those: the limit already leaves cores for
+ * others, and giving up one of two costs a third of the throughput. (Node 20
+ * reports pinning but not container limits, so there it leaves one core free.)
+ * node-llama-cpp's own default ignores such limits. It stays the upper bound,
+ * and GPU builds (no limit) are left alone.
  *
  * Never dispose the instance: other models may be using it. Disposing a
  * model or context frees its memory. The memo is cleared on failure so a
@@ -28,7 +32,9 @@ export function sharedLlama(): Promise<Llama> {
     const { getLlama } = await import("node-llama-cpp");
     const llama = await getLlama();
     if (llama.gpu === false) {
-      llama.maxThreads = Math.max(1, Math.min(llama.maxThreads, availableParallelism() - 1));
+      const usable = availableParallelism();
+      const budget = usable < cpus().length ? usable : usable - 1;
+      llama.maxThreads = Math.max(1, Math.min(llama.maxThreads, budget));
     }
     return llama;
   })().catch((e: unknown) => {

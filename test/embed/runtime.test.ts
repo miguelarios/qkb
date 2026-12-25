@@ -1,4 +1,4 @@
-import { availableParallelism } from "node:os";
+import { availableParallelism, cpus } from "node:os";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LlamaProvider } from "../../src/embed/llama.js";
 import type { sharedLlama } from "../../src/embed/runtime.js";
@@ -12,6 +12,7 @@ vi.mock("node-llama-cpp", () => ({ getLlama, LlamaChatSession: class {} }));
 vi.mock("node:os", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:os")>()),
   availableParallelism: vi.fn(() => 4),
+  cpus: vi.fn(() => new Array(4).fill({})),
 }));
 vi.mock("../../src/embed/models.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../src/embed/models.js")>()),
@@ -63,15 +64,22 @@ beforeEach(() => {
 
 describe("sharedLlama", () => {
   it.each([
-    // cores usable by this process, node-llama-cpp's own limit, expected
-    [4, 4, 3],
-    [8, 8, 7],
-    [2, 4, 1],
-    [1, 4, 1],
+    // CPUs usable by this process, CPUs in the machine, node-llama-cpp's own
+    // limit, expected. The whole machine: one core stays free.
+    [4, 4, 4, 3],
+    [8, 8, 8, 7],
+    [2, 2, 4, 1],
+    [1, 1, 4, 1],
+    // limited by pinning or a container quota: all that was given
+    [3, 4, 4, 3],
+    [2, 4, 4, 2],
+    [1, 4, 4, 1],
     // hyperthreads or efficiency cores: never above what it picked itself
-    [16, 8, 8],
-  ])("%i usable cores, own limit %i: %i threads", async (cores, own, expected) => {
-    vi.mocked(availableParallelism).mockReturnValue(cores);
+    [16, 16, 8, 8],
+    [12, 16, 8, 8],
+  ])("%i of %i CPUs usable, own limit %i: %i threads", async (usable, total, own, expected) => {
+    vi.mocked(availableParallelism).mockReturnValue(usable);
+    vi.mocked(cpus).mockReturnValue(new Array(total).fill({}));
     getLlama.mockResolvedValue(fakeLlama({ maxThreads: own }));
     const llama = await (await freshSharedLlama())();
     expect(llama.maxThreads).toBe(expected);
