@@ -316,11 +316,11 @@ get no `Mcp-Session-Id` either. A 2026-07-28 response is a JSON body; a
 `qkb mcp --watch` (stdio or HTTP) and the standalone `qkb watch` re-run the
 incremental `ingest` + `embed` every `watch.interval` seconds (default 300).
 Changes from a sync client, an editor, or an agent writing notes show up
-within one interval. A no-change pass is cheap (content hashes), passes never
-overlap, and a failed pass (vault unmounted, embedding host down) is logged
-without stopping the server. Requests are answered while a pass runs (during a
-first index, from the notes indexed so far), and
-stopping the server ends a pass early; the next one picks up the rest. The
+within one interval. A no-change pass is cheap: a note whose file did not
+change is not opened (see below). Passes never overlap, and a failed pass
+(vault unmounted, embedding host down) is logged without stopping the server.
+Requests are answered while a pass runs (during a first index, from the notes
+indexed so far), and stopping the server ends a pass early; the next one picks up the rest. The
 database runs in WAL mode, so a separate
 `qkb ingest` can also run while a server is serving.
 
@@ -328,6 +328,13 @@ On a slow disk such as a network folder, up to 16 notes are read at once. That
 needs a larger Node thread pool than the default 4: qkb asks for 20 threads on
 Node 22.18+ and 24.5+. On older releases, set `UV_THREADPOOL_SIZE=20` in the
 environment yourself, or only 3 are read at once. A value you set is kept.
+
+`ingest` skips a note without opening it while its file's size, modification
+time, change time (ctime) and inode are what they were when it was last read. A
+new or edited note is read once more in the next pass before it is skipped, and
+every note is read at least once a day, whatever its file says. On a mount that
+keeps no change times of its own, such as FAT, sshfs or rclone, every pass reads
+every note. `qkb ingest --full` always does.
 
 As a safety net, ingest refuses to run when a vault that has indexed notes
 suddenly contains none. That usually means an unmounted volume, not a real

@@ -54,13 +54,14 @@ import { setImmediate as setImmediateAsync } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import { type Config, configuredVaults, type Vault } from "../config.js";
 import { vectorTableDimension } from "../db/schema.js";
-import { contentHash, Storage } from "../db/storage.js";
+import { contentHash, metadataHash, Storage } from "../db/storage.js";
 import type { EmbeddingProvider } from "../embed/types.js";
-import { embeddingText, type IngestStats, renderFields } from "../types.js";
+import { embeddingText, type IngestStats, type ParsedNote, renderFields } from "../types.js";
 import { chunkText } from "./chunker.js";
+import { FileStates, forgetOtherVaults } from "./file-state.js";
 import type { VectorImporter } from "./import.js";
 import { NoteDataError, parseNote } from "./parser.js";
-import { noteReader, vaultFiles } from "./vault-files.js";
+import { noteReader, unlessAborted, vaultFiles } from "./vault-files.js";
 
 export interface IngestOptions {
   /** Inline-embed path: chunk AND embed every note as it's ingested (the
@@ -69,7 +70,7 @@ export interface IngestOptions {
    * later. Only this path applies the model/dim consistency guard, the
    * `ingest_in_progress` sentinel, and the vector-table rebuild on `--full`. */
   provider?: EmbeddingProvider | null;
-  /** Re-chunk and re-upsert every note, ignoring the content-hash fast path.
+  /** Re-chunk and re-upsert every note, ignoring the stat and content-hash fast paths.
    * With a provider, also rebuilds+re-embeds the whole vault under the
    * provider's (possibly new) model/dim. */
   full?: boolean;
@@ -142,7 +143,8 @@ function skipReason(msg: string): string {
  * in one shot). The vector-consistency guards and the model/dim commit only
  * apply to the inline-embed path.
  *
- * Incremental: unchanged bodies are skipped (frontmatter-only changes still
+ * Incremental: a file whose stat did not change is not opened (see
+ * file-state.ts), unchanged bodies are skipped (frontmatter-only changes still
  * refresh metadata), and a deletion sweep de-indexes docs whose files are
  * gone — guarded so a transient parse failure never causes silent search data
  * loss. Ports `ingest_vault` from pipeline.py branch-for-branch, including the
@@ -273,6 +275,8 @@ export async function ingestVault(
     // by id alone.
     parseFailedPaths: Set<string>;
     files: string[];
+    relPaths: string[]; // of `files`, with `/` separators
+    states: FileStates;
   }
   const runs: VaultRun[] = [];
   for (const vault of vaults) {
@@ -280,6 +284,11 @@ export async function ingestVault(
     const indexedPaths = new Map(Object.entries(vs.indexedPaths()));
     const files = await vaultFiles(vault.path, signal);
     if (files === null) return stats; // aborted before any note was read
+    const relPaths = files.map((f) => relative(vault.path, f).split(sep).join("/"));
+    const states = new FileStates(conn, vault, cfg);
+    if (!full && files.length > 0) {
+      await unlessAborted(states.load(relPaths, missingLines), signal);
+    }
     runs.push({
       vault,
       storage: vs,
@@ -288,6 +297,8 @@ export async function ingestVault(
       parseFailedIds: new Set<string>(),
       parseFailedPaths: new Set<string>(),
       files,
+      relPaths,
+      states,
     });
   }
 
@@ -305,13 +316,14 @@ export async function ingestVault(
     }
   }
 
-  const work: [VaultRun, string][] = runs.flatMap((r) =>
-    r.files.map((f): [VaultRun, string] => [r, f]),
+  const work: [VaultRun, string, string][] = runs.flatMap((r) =>
+    r.files.map((f, i): [VaultRun, string, string] => [r, f, r.relPaths[i] as string]),
   );
   const total = work.length;
   const nextRead = noteReader(
     work.map(([, path]) => path),
     signal,
+    work.map(([run, , relPath]) => run.states.get(relPath)?.signature),
   );
   let aborted = false;
   for (let i = 0; i < work.length; i++) {
@@ -320,24 +332,31 @@ export async function ingestVault(
       aborted = true;
       break;
     }
-    const [run, path] = work[i] as [VaultRun, string];
-    const { indexedPaths, parseFailedIds, parseFailedPaths } = run;
+    const [run, path, relPath] = work[i] as [VaultRun, string, string];
+    const { indexedPaths, parseFailedIds, parseFailedPaths, states } = run;
     const vaultStorage = run.storage;
-    const relPath = relative(run.vault.path, path).split(sep).join("/");
     onProgress?.(i, total, vaults.length > 1 ? `${run.vault.name}/${relPath}` : relPath);
     stats.scanned++;
 
-    let note: ReturnType<typeof parseNote>;
+    let note: ParsedNote | null = null; // null too when it was not opened
+    let noteId: string | null;
+    let signature: string | undefined;
     try {
       if ("error" in read) throw read.error;
-      note = parseNote(
-        path,
-        run.vault.path,
-        cfg.frontmatter,
-        declaredFields,
-        cfg.siblingFields ?? [],
-        read.file,
-      );
+      if ("unchanged" in read) {
+        noteId = states.get(relPath)?.documentId ?? null;
+      } else {
+        note = parseNote(
+          path,
+          run.vault.path,
+          cfg.frontmatter,
+          declaredFields,
+          cfg.siblingFields ?? [],
+          read.file,
+        );
+        noteId = note?.id ?? null;
+        signature = read.file.signature;
+      }
     } catch (e) {
       // An opted-in note that can't be indexed (no id / unparseable date ->
       // NoteDataError), or an unexpected parse failure. Skip cleanly with a
@@ -354,22 +373,46 @@ export async function ingestVault(
       continue;
     }
 
-    if (note === null) {
+    if (noteId === null) {
       // No `id`: not indexed (#33). Not added to `seen`, so the sweep below
       // removes any prior entry for a note that lost its id.
       stats.skipped++;
       stats.withoutId = (stats.withoutId ?? 0) + 1;
+      if (signature !== undefined) {
+        states.record(relPath, signature, {
+          documentId: null,
+          contentHash: null,
+          metadataHash: null,
+          bodyLine: null,
+        });
+      }
       continue;
     }
 
-    if (seen.has(note.id)) {
-      onSkip?.(path, `duplicate id (also ${basename(seen.get(note.id) as string)})`);
+    if (seen.has(noteId)) {
+      onSkip?.(path, `duplicate id (also ${basename(seen.get(noteId) as string)})`);
       stats.skipped++;
       continue;
     }
-    seen.set(note.id, path);
+    seen.set(noteId, path);
+
+    if (note === null) {
+      // Not opened: the index holds what reading it would give.
+      stats.unchanged++;
+      continue;
+    }
 
     const chash = contentHash(note.body);
+    if (signature !== undefined) {
+      // Before the document is stored: should that fail, the row does not
+      // match the index and is not used.
+      states.record(relPath, signature, {
+        documentId: note.id,
+        contentHash: chash,
+        metadataHash: metadataHash(note, run.vault.name),
+        bodyLine: note.bodyLine ?? null,
+      });
+    }
     const stored = storage.getContentHash(note.id);
     if (stored === chash && !full) {
       // Body unchanged. Refresh frontmatter-derived metadata only if it
@@ -427,6 +470,11 @@ export async function ingestVault(
   }
 
   onProgress?.(total, total, null);
+  for (const r of runs) r.states.finish(r.relPaths);
+  forgetOtherVaults(
+    conn,
+    vaults.map((v) => v.name),
+  );
 
   // True iff some file failed to parse at a path we don't recognize from a
   // prior run: a renamed note that also fails to parse can't be linked back

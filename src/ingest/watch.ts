@@ -3,8 +3,8 @@
  *
  * A timer, not filesystem events, is the baseline on purpose: sync clients
  * write through temp-file renames, and bind/network mounts often don't
- * deliver inotify events at all. The content-hash fast path makes a
- * no-change pass cheap, so polling every few minutes costs little.
+ * deliver inotify events at all. Skipping notes whose stat did not
+ * change makes such a pass cheap, so polling every few minutes costs little.
  *
  * Runs never overlap: the next one is scheduled only after the previous one
  * finishes, and `runNow()` joins a run already in flight. A failed run is
