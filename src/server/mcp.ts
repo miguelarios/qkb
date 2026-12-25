@@ -29,8 +29,8 @@
  *    transaction around an `await` would need a lock again.
  *  - Index changes: the stages of one search may see different commits (the
  *    watch loop, or a `qkb` command, writes through its own connection).
- *    `hydrate` skips notes deleted meanwhile. A full rebuild refuses searches
- *    that start after it; one already waiting for a model still answers.
+ *    `hydrate` skips notes deleted meanwhile, and `executeSearch` checks for
+ *    a full rebuild both before and after retrieval.
  *
  * Shutdown waits for the calls in flight (`closeWhenIdle`).
  */

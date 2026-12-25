@@ -357,18 +357,27 @@ describe("concurrent tool calls", () => {
     expect(embed).not.toHaveBeenCalled();
   });
 
-  it("still answers a search that was waiting when a full rebuild started", async () => {
+  it.each([
+    ["at the same dimension", 0, true],
+    ["at a new dimension", 8, true],
+    ["at a new dimension, already finished", 8, false],
+  ])("refuses searches that were waiting when a rebuild started %s", async (_n, extra, running) => {
     const model = hold(embedder, "embedQuery");
-    const slow = call(client, "search", { query: "traefik" });
+    // The filtered search reaches the vector table even while that is empty.
+    const waiting = [{}, { context: "homelab-traefik" }].map((filter) =>
+      call(client, "search", { query: "traefik", ...filter }),
+    );
     await vi.waitFor(() => expect(model.seen.active).toBe(1));
+    const dim = ctx.cfg.embeddingDim + extra;
     const writer = connect(ctx.cfg.dbPath, ctx.cfg.embeddingDim);
-    new Storage(writer).markIngestInProgress();
+    const storage = new Storage(writer);
+    storage.markIngestInProgress();
+    storage.rebuildVectorIndex(dim);
+    if (!running) storage.clearIngestInProgress();
     writer.close();
     model.release();
-    expect((await slow).result[0].document_id).toBe(ID1);
-    expect((await call(client, "search", { query: "traefik" })).error).toContain(
-      "index rebuild in progress",
-    );
+    const message = running ? "index rebuild in progress" : "embedding dimension changed";
+    for (const out of await Promise.all(waiting)) expect(out.error).toContain(message);
   });
 
   it("searches queued for the embedder have not queried the index yet", async () => {
