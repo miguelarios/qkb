@@ -322,6 +322,32 @@ describe("concurrent tool calls", () => {
     for (const o of out) expect(o.result[0].document_id).toBe(ID1);
   });
 
+  it("failed searches and clients that leave hold nothing up", async () => {
+    vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const args = { query: "traefik", rerank: true };
+    const embed = vi
+      .spyOn(FakeProvider.prototype, "embedQuery")
+      .mockRejectedValue(new Error("connection refused"));
+    const failed = await Promise.allSettled(
+      [1, 2, 3, 4].map(() => client.callTool({ name: "search", arguments: args })),
+    );
+    expect(embed).toHaveBeenCalledTimes(4);
+    for (const f of failed) expect(f).toMatchObject({ value: { isError: true } });
+    embed.mockRestore();
+    expect((await call(client, "search", args)).result[0].document_id).toBe(ID1);
+
+    const ranking = hold(reranker, "rank");
+    const leaver = await connectClient(http.url);
+    const left = Promise.allSettled([1, 2, 3, 4].map(() => call(leaver, "search", args)));
+    await vi.waitFor(() => expect(ranking.seen.active).toBe(1));
+    await leaver.close();
+    await left;
+    ranking.release();
+    expect((await call(client, "search", args)).result[0].document_id).toBe(ID1);
+    await ctx.closeWhenIdle();
+    expect(ranking.seen.active).toBe(0);
+  });
+
   it("still answers a search that was waiting when a full rebuild started", async () => {
     const model = hold(embedder, "embedQuery");
     const slow = call(client, "search", { query: "traefik" });
