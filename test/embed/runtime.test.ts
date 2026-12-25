@@ -180,6 +180,16 @@ describe("sharedLlama", () => {
     },
   );
 
+  it("goes by the usable CPUs when the machine's cannot be listed", async () => {
+    vi.mocked(cpus).mockReturnValue([]);
+    getLlama.mockResolvedValue(fakeLlama());
+    const { sharedLlama, fitThreads } = await freshRuntime();
+    const llama = await sharedLlama();
+    expect(llama.maxThreads).toBe(4);
+    fitThreads(); // no telling yet
+    expect(llama.maxThreads).toBe(3);
+  });
+
   it("leaves a GPU build's unlimited setting (0) alone", async () => {
     getLlama.mockResolvedValue(fakeLlama({ gpu: "metal", maxThreads: 0 }));
     const { sharedLlama, fitThreads } = await freshRuntime();

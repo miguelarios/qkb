@@ -28,7 +28,8 @@ export function sharedLlama(): Promise<Llama> {
     const { getLlama } = await import("node-llama-cpp");
     const llama = await getLlama();
     if (llama.gpu === false) {
-      const total = cpus().length;
+      // Empty where a sandbox hides the CPU list.
+      const total = cpus().length || availableParallelism();
       const most = Math.max(1, Math.min(llama.maxThreads, availableParallelism()));
       // One core of the whole machine free. A process limited to some of the
       // CPUs already leaves the others free.
