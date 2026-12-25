@@ -953,7 +953,7 @@ services:
 
 - **Obsidian Sync** (optional, ADR-026): the same image started with the command `obsidian-sync` runs `docker/obsidian-sync.mjs`, which installs Obsidian's `obsidian-headless` client from npm into its `/data` volume and runs `ob sync --continuous` for each vault set up with `ob sync-setup`. It writes `./vaults`; qkb mounts that folder read-only and indexes changes on its normal watch pass. The two services share nothing but the folder.
 
-No cron job is needed: the server re-indexes every `watch.interval` seconds (default 300), and sooner when the filesystem reports changes (`watch.events`; the timer is the baseline because network and Docker Desktop bind mounts often report none). A one-off `docker exec qkb qkb ingest` also works while it serves (the database runs in WAL mode).
+No cron job is needed: the server re-indexes every `watch.interval` seconds (default 300), and sooner when the filesystem reports changes (`watch.events`; such a pass adds, updates and moves notes but leaves deletions to the timer, because a sync may write a deleted file again; the timer is the baseline because network and Docker Desktop bind mounts often report none). A one-off `docker exec qkb qkb ingest` also works while it serves (the database runs in WAL mode).
 
 ---
 

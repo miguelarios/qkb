@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +10,7 @@ import type { WatchChanges } from "../src/ingest/changes.js";
 import { describeRun, eventPassAt, reindexOnce, startWatch } from "../src/ingest/watch.js";
 import { Filters } from "../src/search/filters.js";
 import { executeSearch } from "../src/search/service.js";
+import type { IngestStats } from "../src/types.js";
 
 // Service readiness (#22): WAL lets a writer and a reader share one DB file,
 // and the watch loop keeps the index in step with the vault.
@@ -122,6 +123,37 @@ describe("watch loop", () => {
     expect(idle && describeRun(idle)).toBeNull();
 
     await watcher.stop();
+    conn.close();
+  });
+
+  it("without a sweep, moved and replaced notes are still found once", async () => {
+    const conn = connect(cfg.dbPath, cfg.embeddingDim);
+    const [ID3, ID4] = [ID2.replace(/.$/, "3"), ID2.replace(/.$/, "4")];
+    const path = (name: string) => join(cfg.vaultPath, name);
+    const indexed = () =>
+      conn.prepare("SELECT file_path, id FROM documents ORDER BY file_path, id").raw().all();
+    writeNote(cfg, "moved.md", ID1, "Moved.");
+    writeNote(cfg, "new-id.md", ID2, "Gets another id.");
+    writeNote(cfg, "no-id.md", ID3, "Loses its id.");
+    await reindexOnce(conn, cfg, null);
+
+    renameSync(path("moved.md"), path("a.md"));
+    writeNote(cfg, "new-id.md", ID4, "Gets another id.");
+    writeFileSync(path("no-id.md"), "Half written, for all a pass can tell.\n");
+    const event = await reindexOnce(conn, cfg, null, undefined, false);
+    expect(event.stats.deindexed).toBe(1);
+    expect(indexed()).toEqual([
+      ["a.md", ID1],
+      ["new-id.md", ID4],
+      ["no-id.md", ID3],
+    ]);
+
+    const full = await reindexOnce(conn, cfg, null);
+    expect(full.stats.deindexed).toBe(1);
+    expect(indexed()).toEqual([
+      ["a.md", ID1],
+      ["new-id.md", ID4],
+    ]);
     conn.close();
   });
 
@@ -254,7 +286,7 @@ describe("filesystem events", () => {
     expect(eventPassAt({ first: 0, last: 0 }, { end: 0, took: 2_000 })).toBe(40_000);
   });
 
-  it("an edit is indexed seconds later, and the timer goes on from there", async () => {
+  it("an edit is indexed seconds later, and does not put off the timer", async () => {
     const updated: number[] = [];
     const watcher = startWatch(conn, cfg, null, {
       intervalSec: 300,
@@ -265,7 +297,7 @@ describe("filesystem events", () => {
     expect(updated).toEqual([0]);
 
     writeNote(cfg, "a.md", ID1, "Now with DNS challenge.");
-    fire();
+    fire(); // at 100 s
     await advance(2_000);
     fire(); // still being written
     await advance(2_999);
@@ -274,7 +306,7 @@ describe("filesystem events", () => {
     expect(updated).toEqual([0, 1]);
 
     expect(source.refresh).not.toHaveBeenCalled();
-    await advance(299_999);
+    await advance(194_999); // 300 s after the first pass, not after this one
     expect(updated).toEqual([0, 1]);
     await advance(1);
     expect(updated).toEqual([0, 1, 0]);
@@ -295,6 +327,89 @@ describe("filesystem events", () => {
       await advance(2_000);
     }
     expect(runs).toBe(1 + 4); // on start, then 4 in 4 minutes
+    await watcher.stop();
+  });
+
+  it("notes that a sync removes and writes again later are not embedded anew", async () => {
+    writeNote(cfg, "b.md", ID2, "Another note.");
+    const provider = new FakeProvider(cfg.embeddingDim);
+    const embed = vi.spyOn(provider, "embed");
+    const stats: IngestStats[] = [];
+    const watcher = startWatch(conn, cfg, provider, {
+      intervalSec: 300,
+      watchChanges,
+      onRun: (r) => stats.push(r.stats),
+    });
+    await advance(0);
+    await advance(100_000);
+    embed.mockClear();
+    unlinkSync(join(cfg.vaultPath, "b.md"));
+    fire();
+    await advance(20_000);
+    writeNote(cfg, "b.md", ID2, "Another note.");
+    fire();
+    await advance(20_000);
+    expect(stats).toHaveLength(3);
+    expect(stats.map((s) => [s.indexed, s.deindexed])).toEqual([
+      [2, 0],
+      [0, 0],
+      [0, 0],
+    ]);
+    expect(embed).not.toHaveBeenCalled();
+
+    // Really deleted: gone with the timer's pass, though writes never pause.
+    unlinkSync(join(cfg.vaultPath, "b.md"));
+    for (let s = 140; s < 290; s += 2) {
+      fire();
+      await advance(2_000);
+    }
+    expect(Object.keys(new Storage(conn).indexedPaths())).toEqual(["a.md", "b.md"]);
+    await advance(10_000);
+    expect(Object.keys(new Storage(conn).indexedPaths())).toEqual(["a.md"]);
+    await watcher.stop();
+  });
+
+  it("a full pass that comes due during an event-driven one follows it", async () => {
+    const deindexed: number[] = [];
+    const watcher = startWatch(conn, cfg, null, {
+      intervalSec: 300,
+      watchChanges,
+      onRun: (r) => {
+        deindexed.push(r.stats.deindexed);
+        // The second pass, started at 299 s, takes until after the timer.
+        if (deindexed.length === 2) vi.advanceTimersByTime(5_000);
+      },
+    });
+    await advance(296_000);
+    writeNote(cfg, "c.md", ID2, "Keeps the vault from being empty.");
+    unlinkSync(join(cfg.vaultPath, "a.md"));
+    fire();
+    await advance(3_000);
+    expect(deindexed).toEqual([0, 0, 1]);
+    await advance(299_000);
+    expect(deindexed).toHaveLength(3);
+    await advance(2_000);
+    expect(deindexed).toHaveLength(4); // and the timer goes on
+    await watcher.stop();
+  });
+
+  it("a vault that is empty for a moment fails only the timer's pass", async () => {
+    const runs: number[] = [];
+    let errors = 0;
+    const watcher = startWatch(conn, cfg, null, {
+      intervalSec: 300,
+      watchChanges,
+      onRun: (r) => runs.push(r.stats.scanned),
+      onError: () => errors++,
+    });
+    await advance(100_000);
+    unlinkSync(join(cfg.vaultPath, "a.md"));
+    fire();
+    await advance(3_000);
+    expect([runs, errors]).toEqual([[1, 0], 0]);
+    await advance(197_000);
+    expect(errors).toBe(1);
+    expect(Object.keys(new Storage(conn).indexedPaths())).toEqual(["a.md"]);
     await watcher.stop();
   });
 
@@ -339,6 +454,25 @@ describe("filesystem events", () => {
     fire();
     await advance(15_000);
     expect(runs).toBe(2);
+    await watcher.stop();
+  });
+
+  it("after a failed pass, events wait 5 minutes even if the interval is longer", async () => {
+    const provider = new FakeProvider(cfg.embeddingDim);
+    vi.spyOn(provider, "embed").mockRejectedValueOnce(new Error("connection refused"));
+    let runs = 0;
+    const watcher = startWatch(conn, cfg, provider, {
+      intervalSec: 3600,
+      watchChanges,
+      onRun: () => runs++,
+    });
+    await advance(0);
+    await advance(10_000);
+    fire();
+    await advance(289_000);
+    expect(runs).toBe(0);
+    await advance(1_000);
+    expect(runs).toBe(1);
     await watcher.stop();
   });
 

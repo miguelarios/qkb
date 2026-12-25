@@ -50,7 +50,9 @@ export function watchVaults(
   const roots = vaultPaths.map((p) => resolve(p));
   const watchers = new Map<string, FSWatcher>(); // folder -> its watcher
   const queue = new Set<string>(); // paths to look at again, one at a time
-  const scanned = new Set<string>(); // roots that had their first scan
+  /** Set once the caller may have started a pass: what is watched only from
+   * then on may have changed after that pass read it. */
+  let started = false;
   let busy = false;
   let closed = false;
 
@@ -77,9 +79,10 @@ export function watchVaults(
     }
     // Same rules as `vaultFiles` in pipeline.ts: `*.md`, no dot-prefixed part.
     if (name.split(sep).some((part) => part.startsWith("."))) return;
-    if (name.endsWith(".md")) {
-      onChange();
-    } else if (type === "rename") {
+    const note = name.endsWith(".md");
+    if (note) onChange();
+    // Without native recursion a folder needs a watcher, even one named `x.md`.
+    if (type === "rename" && !(note && recursive)) {
       queue.add(join(dir, name)); // created, deleted or renamed: maybe a folder
       drain();
     }
@@ -104,7 +107,7 @@ export function watchVaults(
   };
 
   /** Watch `top` and the folders below it, and drop watchers of folders no
-   * longer there. True if any of them was not watched before. */
+   * longer there. True if one may hold notes that the last pass missed. */
   const scan = async (top: string): Promise<boolean> => {
     const found = new Set<string>();
     let added = false;
@@ -114,7 +117,7 @@ export function watchVaults(
       // Watch first, then list: a folder created in between shows up in one.
       if (!open(dir)) continue;
       found.add(dir);
-      if (!known) added = true;
+      if (!known && started) added = true;
       if (recursive) break;
       for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
         if (entry.isDirectory() && !entry.name.startsWith(".")) stack.push(join(dir, entry.name));
@@ -137,10 +140,7 @@ export function watchVaults(
     for (const path of queue) {
       queue.delete(path);
       if (roots.includes(path)) {
-        const added = await scan(path);
-        // Folders that appeared unseen may hold notes the last pass missed.
-        if (added && scanned.has(path) && !closed) onChange();
-        scanned.add(path);
+        if ((await scan(path)) && !closed) onChange();
         continue;
       }
       const st = await lstat(path).catch(() => null);
@@ -175,5 +175,6 @@ export function watchVaults(
   };
 
   refresh();
+  started = true;
   return { refresh, close };
 }

@@ -318,7 +318,8 @@ get no `Mcp-Session-Id` either. A 2026-07-28 response is a JSON body; a
 `qkb mcp --watch` (stdio or HTTP) and the standalone `qkb watch` re-run the
 incremental `ingest` + `embed` every `watch.interval` seconds (default 300).
 Changes from a sync client, an editor, or an agent writing notes show up
-within one interval, and usually within seconds (see below). A no-change pass
+within one interval, and new and edited notes usually within seconds (see
+below). A no-change pass
 is cheap (content hashes), passes never overlap, and a failed pass (vault
 unmounted, embedding host down) is logged without stopping the server. Requests are answered while a pass runs (during a
 first index, from the notes indexed so far), and
@@ -329,8 +330,11 @@ database runs in WAL mode, so a separate
 Where the filesystem reports changes, a pass starts 3 seconds after the last
 write, or a minute after the first if writes never pause. To keep the load
 low, such a pass starts no sooner than 15 seconds after the previous one, or
-20 times as long as that one took, and not at all while passes fail. The timer
-runs regardless and is the only trigger where changes are not reported (many
+20 times as long as that one took; after a failed pass it waits one interval,
+but at most 5 minutes. It adds, updates and moves notes, while deleted ones
+disappear with the timer's next pass, so that a sync which removes a file and
+writes it again later does not have the note embedded again. The timer
+runs regardless, however busy the vault, and is the only trigger where changes are not reported (many
 network mounts, Docker Desktop bind mounts) or when the system's file-watch
 limit is reached (logged once). During a long edit a note is re-embedded
 several times per interval instead of once, which can matter with a paid

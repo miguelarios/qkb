@@ -41,6 +41,13 @@ describe("watchVaults", () => {
   const start = (recursive = false): void => {
     source = watchVaults([vault], onChange, onNotice, watchFn, recursive);
   };
+  /** Start, and forget the change reported at the end of the first scan. */
+  const started = async (): Promise<void> => {
+    start();
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
+    expect(folders()).toHaveLength(3);
+    onChange.mockClear();
+  };
   const live = (): FakeWatcher[] => opened.filter((w) => !w.closed);
   const folders = (): string[] =>
     live()
@@ -71,14 +78,14 @@ describe("watchVaults", () => {
     start();
     await vi.waitFor(() => expect(folders()).toEqual(["", "projects", "projects/alpha"]));
     expect(opened.every((w) => w.options.persistent === false)).toBe(true);
-    expect(onChange).not.toHaveBeenCalled(); // the first scan is not a change
+    // The caller's first pass may have read a note before its folder was watched.
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
     source.close();
     expect(live()).toEqual([]);
   });
 
   it("reports notes, and nothing that ingest ignores", async () => {
-    start();
-    await vi.waitFor(() => expect(folders()).toHaveLength(3));
+    await started();
     at("").fire("rename", ".obsidian");
     at("").fire("change", ".obsidian");
     at("projects").fire("rename", ".draft.md");
@@ -99,8 +106,7 @@ describe("watchVaults", () => {
   });
 
   it("follows folders that are created, renamed and deleted", async () => {
-    start();
-    await vi.waitFor(() => expect(folders()).toHaveLength(3));
+    await started();
 
     mkdirSync(join(vault, "area/deep"), { recursive: true });
     at("").fire("rename", "area");
@@ -135,6 +141,23 @@ describe("watchVaults", () => {
     },
   );
 
+  it("asks for no pass when everything was watched before the caller's first one", async () => {
+    rmSync(join(vault, "projects"), { recursive: true });
+    start();
+    await new Promise((r) => setTimeout(r, 50)); // the first scan ends
+    expect(folders()).toEqual([""]);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("watches a new folder whose name ends in .md", async () => {
+    await started();
+    mkdirSync(join(vault, "readme.md"));
+    at("").fire("rename", "readme.md");
+    await vi.waitFor(() => expect(folders()).toContain("readme.md"));
+    at("readme.md").fire("rename", "note.md");
+    expect(onChange).toHaveBeenCalled();
+  });
+
   it("skips a folder it may not read, silently", async () => {
     openError = (path) => (path.endsWith("alpha") ? "EACCES" : null);
     start();
@@ -158,8 +181,7 @@ describe("watchVaults", () => {
   });
 
   it("survives a watcher error, and refresh() watches everything anew", async () => {
-    start();
-    await vi.waitFor(() => expect(folders()).toHaveLength(3));
+    await started();
     const broken = at("projects");
     broken.emit("error", Object.assign(new Error("stale"), { code: "ESTALE" }));
     expect(folders()).toEqual(["", "projects/alpha"]);

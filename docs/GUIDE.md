@@ -260,7 +260,7 @@ searched only when named, or with `--all-vaults` / `all_vaults: true`.
 
 With `qkb mcp --watch` or `qkb watch` running, the `ingest` and `embed` steps
 happen on their own, usually seconds after a change (`watch.events`) and at the
-latest every `watch.interval` seconds.
+latest every `watch.interval` seconds. Deleted notes always wait for the latter.
 
 ## Merging separate databases
 

@@ -10,9 +10,15 @@
  * top: they bring the next pass forward, and where none arrive the timer
  * works as if they did not exist. `eventPassAt` decides how soon, so that
  * neither an autosaving editor, a bulk sync nor a slow embedding provider
- * turns into back-to-back passes. After a failed pass events are ignored
- * until the timer gets one through, so a provider that is down is retried
- * (and reported) no more often than without them.
+ * turns into back-to-back passes. After a failed pass events wait for
+ * `watch.interval`, or 5 minutes if that is shorter, so a provider that is
+ * down is not retried (and reported) all the time.
+ *
+ * An event-driven pass only adds and updates notes. Removing those whose files
+ * are gone is left to the timer's passes: a sync may delete a file and write
+ * it again much later than the 3 seconds events have to pause for, and each
+ * such note would be embedded anew. So event-driven passes never put off the
+ * timer; a full pass runs once per interval however busy the vault is.
  *
  * Runs never overlap: the next one is scheduled only after the previous one
  * finishes, and `runNow()` joins a run already in flight. A failed run is
@@ -36,14 +42,16 @@ export interface ReindexResult {
 
 /** One incremental pass: structural ingest, then embed whatever is pending.
  * With `provider` null only the keyword index is refreshed. An aborted
- * `signal` ends the pass early; the next one picks up what is left. */
+ * `signal` ends the pass early; the next one picks up what is left. Without
+ * `sweep`, notes whose files are gone stay indexed (see `IngestOptions`). */
 export async function reindexOnce(
   conn: Database.Database,
   cfg: Config,
   provider: EmbeddingProvider | null,
   signal?: AbortSignal,
+  sweep = true,
 ): Promise<ReindexResult> {
-  const stats = await ingestVault(conn, cfg, { signal });
+  const stats = await ingestVault(conn, cfg, { signal, sweep });
   const embedded =
     provider !== null && !signal?.aborted ? await embedPending(conn, cfg, provider, { signal }) : 0;
   return { stats, embedded };
@@ -58,16 +66,19 @@ const MIN_GAP_MS = 15_000;
 /** ...and this many times what that pass took, so these passes stay under 5%
  * of the time however large the vault or slow the embedding provider. */
 const GAP_FACTOR = 20;
+/** Pause after a failed pass instead, or `intervalSec` if that is shorter. */
+const RETRY_MS = 300_000;
 
 /** When the pass for events first and last seen at these times is due, given
- * when the previous pass ended and how long it took (all in ms). */
+ * when the previous pass ended, how long it took and, if it failed, how long
+ * to wait after it (all in ms). */
 export function eventPassAt(
   events: { first: number; last: number },
-  prev: { end: number; took: number },
+  prev: { end: number; took: number; retry?: number },
 ): number {
   return Math.max(
     Math.min(events.last + QUIET_MS, events.first + MAX_WAIT_MS),
-    prev.end + Math.max(MIN_GAP_MS, GAP_FACTOR * prev.took),
+    prev.end + (prev.retry ?? Math.max(MIN_GAP_MS, GAP_FACTOR * prev.took)),
   );
 }
 
@@ -86,7 +97,7 @@ export interface WatchOptions {
 }
 
 export interface Watcher {
-  /** Run a pass now (or join the one in flight) and resolve with its result;
+  /** Run a full pass now (or join the one in flight) and resolve with its result;
    * resolves null if that pass failed. */
   runNow(): Promise<ReindexResult | null>;
   /** Stop scheduling passes, cut an in-flight one short (after its current
@@ -108,15 +119,15 @@ export function startWatch(
   let changes: ChangeSource | null = null;
   let events: { first: number; last: number } | null = null; // not yet picked up
   let eventTimer: NodeJS.Timeout | null = null;
-  let prev = { end: Number.NEGATIVE_INFINITY, took: 0 };
-  let failed = false;
+  let prev: Parameters<typeof eventPassAt>[1] = { end: Number.NEGATIVE_INFINITY, took: 0 };
 
   const schedule = (): void => {
     if (abort.signal.aborted) return;
     timer = setTimeout(() => {
       timer = null;
       changes?.refresh();
-      void runNow();
+      // An event-driven pass in flight starts the full one when it ends.
+      if (!inFlight) void run(true);
     }, intervalSec * 1000);
     // Never keep the process alive just for the next re-index.
     timer.unref();
@@ -124,10 +135,10 @@ export function startWatch(
 
   /** Run the pass that `events` ask for, once it is due. */
   const scheduleEventPass = (): void => {
-    if (abort.signal.aborted || eventTimer || inFlight || failed || !events) return;
+    if (abort.signal.aborted || eventTimer || inFlight || !events) return;
     const wait = eventPassAt(events, prev) - performance.now();
     if (wait <= 0) {
-      void runNow();
+      void run(false);
       return;
     }
     // Later than the timer is pointless (and could overflow setTimeout).
@@ -147,9 +158,10 @@ export function startWatch(
     scheduleEventPass();
   };
 
-  const runNow = (): Promise<ReindexResult | null> => {
-    if (inFlight) return inFlight;
-    if (timer) {
+  /** Start a pass; none may be in flight. A full one also removes deleted
+   * notes and restarts the timer, an event-driven one does neither. */
+  const run = (full: boolean): Promise<ReindexResult | null> => {
+    if (full && timer) {
       clearTimeout(timer);
       timer = null;
     }
@@ -160,9 +172,9 @@ export function startWatch(
     events = null; // this pass sees them; later ones ask for another
     const start = performance.now();
     inFlight = (async () => {
-      failed = true;
+      let failed = true;
       try {
-        const result = await reindexOnce(conn, cfg, provider, abort.signal);
+        const result = await reindexOnce(conn, cfg, provider, abort.signal, full);
         failed = false;
         onRun?.(result);
         return result;
@@ -171,14 +183,18 @@ export function startWatch(
         return null;
       } finally {
         const end = performance.now();
-        prev = { end, took: end - start };
+        const retry = failed ? Math.min(intervalSec * 1000, RETRY_MS) : undefined;
+        prev = { end, took: end - start, retry };
         inFlight = null;
-        schedule();
+        if (full) schedule();
+        else if (!timer && !abort.signal.aborted) void run(true); // it came due meanwhile
         scheduleEventPass();
       }
     })();
     return inFlight;
   };
+
+  const runNow = (): Promise<ReindexResult | null> => inFlight ?? run(true);
 
   if (watchChanges) {
     const roots = configuredVaults(cfg).map((v) => v.path);
