@@ -44,7 +44,7 @@ vi.mock("node-llama-cpp", () => {
           gpu.loaded.push(name);
           return {
             getEmbeddingFor: async () => ({ vector: [1, 0] }),
-            rankAll: async (_q: string, docs: string[]) => docs.map(() => 1),
+            rank: async () => 1,
             getSequence: () => ({}),
             dispose: async () => {},
           };
