@@ -255,11 +255,19 @@ describe("filesystem events", () => {
     fire = onChange;
     return source as unknown as ReturnType<WatchChanges>;
   };
-  /** Move the clock, then let a pass that became due run to its end (it
-   * needs event loop turns, which stay real). */
+  /** Let a pass that is running get to its end. It needs real event loop turns,
+   * and may read files in the background. */
+  const settle = async (): Promise<void> => {
+    for (let quiet = 0; quiet < 10; quiet++) {
+      await new Promise((r) => setImmediate(r));
+      if (process.getActiveResourcesInfo().some((r) => /^(FSReq|FileHandle)/.test(r))) quiet = -1;
+    }
+  };
+  /** Move the clock, then let a pass that became due end. */
   const advance = async (ms: number): Promise<void> => {
+    await settle();
     await vi.advanceTimersByTimeAsync(ms);
-    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    await settle();
   };
 
   beforeEach(async () => {
@@ -345,10 +353,12 @@ describe("filesystem events", () => {
     embed.mockClear();
     unlinkSync(join(cfg.vaultPath, "b.md"));
     fire();
-    await advance(20_000);
+    await advance(3_000); // the pass, which the clock must not outrun
+    await advance(17_000);
     writeNote(cfg, "b.md", ID2, "Another note.");
     fire();
-    await advance(20_000);
+    await advance(3_000);
+    await advance(17_000);
     expect(stats).toHaveLength(3);
     expect(stats.map((s) => [s.indexed, s.deindexed])).toEqual([
       [2, 0],
