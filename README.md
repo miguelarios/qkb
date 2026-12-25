@@ -121,11 +121,13 @@ embedding:
 The OpenAI API key is read from the `QKB_OPENAI_API_KEY` environment
 variable only — it's never stored in `config.yaml`.
 
-### Faster CLI searches with a running server
+### Faster CLI and stdio MCP searches with a running server
 
 `qkb query` and `qkb vsearch` load the `llama` model on every run, which takes
-seconds; the search itself takes about a tenth of one. If `qkb mcp --http` is
-already running, let the CLI use the model it has loaded:
+seconds; the search itself takes about a tenth of one. `qkb mcp` over stdio
+loads it once per session, and each session (desktop clients start one each)
+keeps its own copy in memory. If `qkb mcp --http` is already running, let them
+use the model it has loaded:
 
 ```yaml
 embedding:
@@ -137,10 +139,13 @@ Your local index is still what gets searched, so output is the same. The
 server must run the same qkb version with the same embedding settings. If it
 doesn't, or can't be reached within half a second, or doesn't answer within two
 (for example while it is loading its model or embedding notes), qkb prints one
-warning on stderr and loads the model itself.
+warning on stderr and loads the model itself. A stdio session then keeps using
+its own model until it ends; start a new session to use the server again.
 
 - `qkb search` (keywords only) needs no model and never contacts the server.
-- `--rerank` and `--expand` still load their own models locally.
+- Reranking and query expansion still load their own models locally, and
+  `qkb embed`, `qkb watch` and `qkb mcp --watch` still embed notes locally.
+- `qkb mcp --http` itself ignores the setting, so a shared config file is safe.
 - The setting is ignored for `ollama` and `openai`, which load nothing locally.
 - Prefer an IP address or `localhost`: if a host name's DNS server is down, results still
   print, but the command may take a few more seconds to exit.
@@ -325,7 +330,7 @@ claude mcp add --transport http qkb http://127.0.0.1:8181/mcp
 ```
 
 The HTTP server is stateless (`POST /mcp`) and also serves
-`GET /health` and `POST /embed` (see "Faster CLI searches with a running server"). It binds to loopback by default. Requests from a browser page
+`GET /health` and `POST /embed` (see "Faster CLI and stdio MCP searches with a running server"). It binds to loopback by default. Requests from a browser page
 on another origin are refused unless that origin is listed in
 `mcp.allowed_origins` / `QKB_ALLOWED_ORIGINS` (protection against DNS
 rebinding). There is no authentication: on a shared network, keep it behind

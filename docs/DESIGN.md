@@ -690,12 +690,12 @@ qkb mcp --http --host 0.0.0.0           # all interfaces (containers, LAN)
 
 ### 9.3 HTTP Transport
 
-`qkb mcp --http` (`src/server/http.ts`) is the only HTTP surface; there is no separate REST API. It is stateless: every `POST /mcp` gets a fresh MCP server over one shared context (connection, provider, lock), with no streaming. The SDK's `createMcpHandler` serves protocol revision 2026-07-28 (no handshake, no session; plain JSON responses) and falls back to stateless serving for clients on a 2025 revision, answered as a single-message `text/event-stream` (ADR-024); stdio goes through `serveStdio`, which picks the revision from the client's opening message. `GET /health` serves container probes. `POST /embed` returns one query's vector to a CLI that has `embedding.server_url` set (`src/embed/server.ts`), so it need not load the model; the caller sends its qkb version and embedding settings, and gets no vector if they differ. It binds to loopback by default (`mcp.host`/`mcp.port`, `QKB_MCP_HOST`/`QKB_MCP_PORT`). Requests carrying a browser `Origin` are refused unless it is loopback or listed in `mcp.allowed_origins` / `QKB_ALLOWED_ORIGINS` (DNS-rebinding guard). There is no authentication; on a shared network put it behind a firewall or an authenticating reverse proxy.
+`qkb mcp --http` (`src/server/http.ts`) is the only HTTP surface; there is no separate REST API. It is stateless: every `POST /mcp` gets a fresh MCP server over one shared context (connection, provider, lock), with no streaming. The SDK's `createMcpHandler` serves protocol revision 2026-07-28 (no handshake, no session; plain JSON responses) and falls back to stateless serving for clients on a 2025 revision, answered as a single-message `text/event-stream` (ADR-024); stdio goes through `serveStdio`, which picks the revision from the client's opening message. `GET /health` serves container probes. `POST /embed` returns one query's vector to a CLI search or stdio MCP session that has `embedding.server_url` set (`src/embed/server.ts`), so it need not load the model (after one failure the caller uses its own model until it exits; the HTTP server itself never asks); the caller sends its qkb version and embedding settings, and gets no vector if they differ. It binds to loopback by default (`mcp.host`/`mcp.port`, `QKB_MCP_HOST`/`QKB_MCP_PORT`). Requests carrying a browser `Origin` are refused unless it is loopback or listed in `mcp.allowed_origins` / `QKB_ALLOWED_ORIGINS` (DNS-rebinding guard). There is no authentication; on a shared network put it behind a firewall or an authenticating reverse proxy.
 
 ```
 POST /mcp       # MCP JSON-RPC (Streamable HTTP, stateless)
 GET  /health    # liveness probe
-POST /embed     # one query's vector, for the CLI (`embedding.server_url`)
+POST /embed     # one query's vector, for the CLI and stdio MCP (`embedding.server_url`)
 ```
 
 ---
@@ -819,7 +819,7 @@ embedding:
   local_gguf_file: embeddinggemma-300M-Q8_0.gguf
   model_cache_dir: ~/.cache/qkb/models
   openai_base_url: ""                 # empty = unset; API key from env only (QKB_OPENAI_API_KEY), never in the file
-  server_url: ""                      # empty = unset; running `qkb mcp --http` whose loaded model CLI searches borrow
+  server_url: ""                      # empty = unset; running `qkb mcp --http` whose loaded model CLI and stdio MCP searches borrow
   # doc_template / query_template: optional "{t}" prompt templates
 
 chunking:

@@ -8,6 +8,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +24,7 @@ import {
   summarizeSkips,
 } from "../src/cli/ingest.js";
 import { createProgram } from "../src/cli.js";
+import { FakeProvider } from "../src/embed/fake.js";
 import { readVersion } from "../src/version.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -869,6 +872,169 @@ describe("qkb CLI (subprocess)", () => {
       if (child.exitCode === null) child.kill("SIGKILL");
     }
   }, 15_000);
+
+  describe("embedding.server_url in qkb mcp", () => {
+    // Stands in for the lending server: echoes the caller's settings, so its
+    // vectors are accepted, and records each query it is asked for.
+    let lender: Server;
+    let lenderUrl: string;
+    let asked: string[];
+    let mode: "ok" | "broken" | "hung";
+
+    beforeEach(async () => {
+      asked = [];
+      mode = "ok";
+      const fake = new FakeProvider(8);
+      lender = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const { query, embedding } = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+        asked.push(query);
+        if (mode === "hung") return;
+        if (mode === "broken") res.statusCode = 503;
+        res.end(JSON.stringify({ embedding, vector: await fake.embedQuery(query) }));
+      });
+      await new Promise<void>((resolve) => lender.listen(0, "127.0.0.1", resolve));
+      lenderUrl = `http://127.0.0.1:${(lender.address() as AddressInfo).port}`;
+      writeNote("n1.md", ID1, { body: "Notes about traefik." });
+      writeNote("n2.md", ID2, { body: "Notes about dns." });
+      await runAsync(["ingest"]);
+      await runAsync(["embed"]);
+    });
+
+    afterEach(() => {
+      lender.closeAllConnections();
+      lender.close();
+    });
+
+    /** `run()` blocks this process, which has to serve the lender. */
+    const runAsync = (args: string[]) =>
+      new Promise<void>((resolve, reject) => {
+        const child = spawn(process.execPath, [distCli, ...args], {
+          env: { ...process.env, ...env },
+          stdio: "ignore",
+        });
+        child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`exit ${code}`))));
+      });
+
+    async function search(client: Client, query: string): Promise<string> {
+      const result = await client.callTool({ name: "search", arguments: { query } });
+      return (result.content as { text: string }[])[0]?.text ?? "";
+    }
+
+    /** One stdio session; `errors` holds anything on stdout that is not MCP. */
+    async function session(url: string, use: (client: Client) => Promise<string[]>) {
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [distCli, "mcp"],
+        env: { ...(process.env as Record<string, string>), ...env, QKB_SERVER_URL: url },
+        stderr: "pipe",
+      });
+      let stderr = "";
+      transport.stderr?.on("data", (d: Buffer) => {
+        stderr += d.toString();
+      });
+      const errors: Error[] = [];
+      const client = new Client({ name: "qkb-cli-test-client", version: "0.1.0" });
+      client.onerror = (e) => errors.push(e);
+      try {
+        await client.connect(transport);
+        const results = await use(client);
+        expect(errors).toEqual([]);
+        return { results, stderr };
+      } finally {
+        await client.close();
+      }
+    }
+
+    it("a stdio session uses the server's vectors, with the same results", async () => {
+      const use = async (c: Client) => [await search(c, "traefik"), await search(c, "dns")];
+      const local = await session("", use);
+      expect(asked).toEqual([]);
+      expect(local.results[0]).toContain(ID1);
+      expect(await session(lenderUrl, use)).toEqual(local);
+      expect(asked).toEqual(["traefik", "dns"]);
+    }, 15_000);
+
+    it("a stdio session whose server fails warns once and stays local", async () => {
+      const use = async (c: Client) => {
+        const first = await search(c, "traefik");
+        mode = "broken";
+        const second = await search(c, "dns");
+        mode = "ok";
+        return [first, second, await search(c, "notes")];
+      };
+      const local = await session("", use);
+      const { results, stderr } = await session(lenderUrl, use);
+      expect(results).toEqual(local.results);
+      expect(stderr.match(/embedding\.server_url not used.*HTTP 503/g)).toHaveLength(1);
+      expect(asked).toEqual(["traefik", "dns"]);
+    }, 15_000);
+
+    it("closing a stdio session drops the query instead of embedding it here", async () => {
+      mode = "hung";
+      const child = spawn(process.execPath, [distCli, "mcp"], {
+        env: { ...process.env, ...env, QKB_SERVER_URL: lenderUrl },
+        stdio: ["pipe", "ignore", "pipe"],
+      });
+      try {
+        let stderr = "";
+        child.stderr.on("data", (d: Buffer) => {
+          stderr += d.toString();
+        });
+        const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
+        const clientInfo = { name: "qkb-cli-test-client", version: "0.1.0" };
+        const messages = [
+          {
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo },
+          },
+          { method: "notifications/initialized" },
+          {
+            id: 2,
+            method: "tools/call",
+            params: { name: "search", arguments: { query: "traefik" } },
+          },
+        ];
+        for (const m of messages) {
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
+        }
+        await vi.waitFor(() => expect(asked).toEqual(["traefik"]), 10_000);
+        child.stdin.end();
+        expect(await exited).toBe(0);
+        // The fallback would have said so.
+        expect(stderr).toBe("");
+      } finally {
+        if (child.exitCode === null) child.kill("SIGKILL");
+      }
+    }, 15_000);
+
+    it("qkb mcp --http never asks another server", async () => {
+      const child = spawn(process.execPath, [distCli, "mcp", "--http", "--port", "0"], {
+        env: { ...process.env, ...env, QKB_SERVER_URL: lenderUrl },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      try {
+        const url = await new Promise<string>((resolve, reject) => {
+          let err = "";
+          child.stderr.on("data", (d: Buffer) => {
+            err += d.toString();
+            const m = err.match(/listening on (http:\/\/\S+\/mcp)/);
+            if (m?.[1]) resolve(m[1]);
+          });
+          child.on("exit", (code) => reject(new Error(`exited ${code}: ${err}`)));
+        });
+        const client = new Client({ name: "qkb-cli-http-client", version: "0.1.0" });
+        await client.connect(new StreamableHTTPClientTransport(new URL(url)));
+        expect(await search(client, "traefik")).toContain(ID1);
+        await client.close();
+        expect(asked).toEqual([]);
+      } finally {
+        child.kill("SIGKILL");
+      }
+    }, 15_000);
+  });
 });
 
 // Unit tests for the CLI-level half of Ctrl-C handling: once the pipeline

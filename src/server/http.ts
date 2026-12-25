@@ -12,7 +12,8 @@
  * must accept anyway.
  *
  * Also serves `GET /health` for container probes, and `POST /embed`, which
- * embeds one search query for a CLI on the same model (src/embed/server.ts).
+ * embeds one search query for a CLI or stdio session on the same model
+ * (src/embed/server.ts).
  *
  * DNS-rebinding guard: a browser page on some other site can make requests
  * to a server bound on localhost. Requests that carry an `Origin` header

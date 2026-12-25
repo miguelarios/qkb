@@ -32,6 +32,7 @@ import { type Config, configuredVaults, loadConfig, vaultPathFor } from "../conf
 import { connect } from "../db/schema.js";
 import { Storage } from "../db/storage.js";
 import { getProvider } from "../embed/provider.js";
+import { viaServer } from "../embed/server.js";
 import type { EmbeddingProvider } from "../embed/types.js";
 import { describeRun, startWatch, type Watcher } from "../ingest/watch.js";
 import { getExpander, type QueryExpander } from "../llm/expand.js";
@@ -399,11 +400,19 @@ export function startServerWatch(ctx: QkbContext, intervalSec: number): Watcher 
  * the factory for it; every instance shares the one context. */
 export async function runServer(opts: ServeOptions = {}): Promise<void> {
   const ctx = await createContext();
+  // Here and not in createContext: the HTTP server is the one that lends its
+  // model, and must never ask (it could be asking itself).
+  const closing = new AbortController();
+  ctx.provider = viaServer(ctx.provider, ctx.cfg, {
+    onWarning: (m) => console.error(`qkb: ${m}`),
+    signal: closing.signal,
+  });
   const watcher = opts.watch ? startServerWatch(ctx, opts.interval ?? ctx.cfg.watchInterval) : null;
   let closed = false;
   // serveStdio owns the transport's `onclose`, so teardown hangs off close().
   class Transport extends StdioServerTransport {
     override async close(): Promise<void> {
+      closing.abort();
       await super.close();
       if (closed) return;
       closed = true;

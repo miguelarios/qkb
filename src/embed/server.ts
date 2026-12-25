@@ -1,8 +1,9 @@
-/** Borrow a running qkb HTTP server's loaded model for a CLI search
- * (`embedding.server_url` / `QKB_SERVER_URL`).
+/** Borrow a running qkb HTTP server's loaded model for a CLI search or a
+ * stdio MCP session (`embedding.server_url` / `QKB_SERVER_URL`).
  *
  * A one-shot `qkb query` spends nearly all its time loading the embedding
- * model. The server (`qkb mcp --http`) already has it in memory, so only the
+ * model, and every stdio session holds its own copy of it. The server
+ * (`qkb mcp --http`) already has it in memory, so only the
  * query's vector is asked for (`POST /embed`); the index, ranking and output
  * stay local, and results are the ones the local model would give.
  *
@@ -43,6 +44,9 @@ export function embeddingIdentity(
 
 export interface ServerQueryOptions {
   onWarning: (message: string) => void;
+  /** Aborted when nobody wants the answer any more: a query waiting for the
+   * server then fails at once instead of loading the model. */
+  signal?: AbortSignal;
   /** Overridable for tests. */
   connectTimeoutMs?: number;
   answerTimeoutMs?: number;
@@ -50,7 +54,12 @@ export interface ServerQueryOptions {
 
 /** Wrap `local` so queries are embedded by the server at `cfg.serverUrl`.
  * Returns `local` itself when no server is configured, or when the provider
- * is already a service (`ollama`, `openai`) with nothing to load here. */
+ * is already a service (`ollama`, `openai`) with nothing to load here.
+ *
+ * After one failure the server is not asked again, also in a long session.
+ * That search had to load the local model, which then stays loaded: going
+ * back to the server would save neither time nor memory, and could cost
+ * another timeout. */
 export function viaServer(
   local: EmbeddingProvider,
   cfg: Config,
@@ -75,7 +84,7 @@ export function viaServer(
         try {
           return checkedVector(await postQuery(serverUrl, query, mine, opts), mine);
         } catch (e) {
-          // Asked once: query expansion embeds several texts per search.
+          if (opts.signal?.aborted) throw e;
           usable = false;
           const reason = e instanceof Error ? e.message : String(e);
           opts.onWarning(`embedding.server_url not used, loading the model here: ${reason}`);
@@ -144,6 +153,7 @@ async function postQuery(
       {
         method: "POST",
         agent: false,
+        signal: opts.signal,
         headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
       },
       (res) => {

@@ -13,8 +13,8 @@ export interface Config {
   embeddingModel: string;
   embeddingDim: number;
   ollamaHost: string;
-  /** Base URL of a running `qkb mcp --http` that CLI searches ask for the
-   * query's vector instead of loading the model. Null = never ask. */
+  /** Base URL of a running `qkb mcp --http` that CLI and stdio MCP
+   * searches ask for the query's vector instead of loading the model. Null = never ask. */
   serverUrl: string | null;
   embeddingDocTemplate: string | null;
   embeddingQueryTemplate: string | null;
