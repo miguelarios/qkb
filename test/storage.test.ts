@@ -377,6 +377,43 @@ describe("db/storage", () => {
     expect(s.indexedPaths()).toEqual({ [note.filePath]: note.id });
   });
 
+  it("looks up the vectors it deletes instead of reading the whole vector table", async () => {
+    const chunks = [0, 1, 2].map((index) => ({ index, text: `text ${index}`, tokenCount: 1 }));
+    const vectors = await provider.embed(chunks.map((c) => c.text));
+    const s = new Storage(conn);
+    const write = (n: ParsedNote) => s.upsert(n, contentHash(n.body), chunks, vectors);
+    const [a, b, c] = ["a", "b", "c"].map((id) => makeNote({ id, filePath: `${id}.md` })) as [
+      ParsedNote,
+      ParsedNote,
+      ParsedNote,
+    ];
+    for (const n of [a, b, c]) write(n);
+
+    const spy = vi.spyOn(conn, "prepare");
+    const fresh = new Storage(conn);
+    fresh.upsert(a, contentHash("edited"), chunks, vectors);
+    fresh.updateMetadataIfChanged({ ...b, fields: { author: "Alice Smith" } }, contentHash(b.body));
+    fresh.delete("c");
+    const deletes = spy.mock.calls
+      .map(([sql]) => sql)
+      .filter((sql) => sql.startsWith("DELETE FROM chunks_vec"));
+    spy.mockRestore();
+
+    const plan = (sql: string) =>
+      conn
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(...Array(sql.split("?").length - 1).fill(1n))
+        .map((r) => (r as { detail: string }).detail);
+    expect(deletes.length).toBeGreaterThan(0);
+    const wholeTable = plan("DELETE FROM chunks_vec");
+    for (const sql of deletes) expect(plan(sql)).not.toEqual(wholeTable);
+    const left = conn
+      .prepare("SELECT c.document_id FROM chunks_vec v JOIN chunks c ON c.id = v.chunk_id")
+      .pluck();
+    expect(left.all()).toEqual(["a", "a", "a"]);
+    expect(count(conn, "chunks_vec")).toBe(3);
+  });
+
   describe("finding a note's FTS row", () => {
     const chunk = { index: 0, text: "text", tokenCount: 1 };
     const note = (id: string, title = id) => makeNote({ id, title, filePath: `${id}.md` });

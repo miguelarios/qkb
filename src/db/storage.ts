@@ -472,17 +472,17 @@ export class Storage {
     return true;
   }
 
-  private dropVectors(docId: string): void {
-    const ids = (
-      this.prepare("SELECT id FROM chunks WHERE document_id = ?").all(docId) as {
-        id: number;
-      }[]
-    ).map((r) => BigInt(r.id));
-    if (ids.length > 0) {
-      this.conn
-        .prepare(`DELETE FROM chunks_vec WHERE chunk_id IN (${placeholders(ids.length)})`)
-        .run(...ids);
-    }
+  /** Delete the vectors of a note's chunks and return how many chunks it has.
+   * One statement per chunk: `chunk_id IN (?,?)` makes vec0 read the whole
+   * table, `chunk_id = ?` is a lookup. */
+  private dropVectors(docId: string): number {
+    const ids = this.prepare("SELECT id FROM chunks WHERE document_id = ?").all(docId) as {
+      id: number;
+    }[];
+    const drop = this.prepare("DELETE FROM chunks_vec WHERE chunk_id = ?");
+    // BigInt binds — see the note in upsert() above.
+    for (const { id } of ids) drop.run(BigInt(id));
+    return ids.length;
   }
 
   /** Document ids indexed from vaults NOT in `vaultNames` — left behind when
@@ -507,17 +507,7 @@ export class Storage {
   }
 
   private deleteChunks(docId: string): void {
-    const ids = (
-      this.prepare("SELECT id FROM chunks WHERE document_id = ?").all(docId) as {
-        id: number;
-      }[]
-    ).map((r) => r.id);
-    if (ids.length > 0) {
-      const marks = placeholders(ids.length);
-      // BigInt binds — see the note in upsert() above.
-      this.conn
-        .prepare(`DELETE FROM chunks_vec WHERE chunk_id IN (${marks})`)
-        .run(...ids.map((id) => BigInt(id)));
+    if (this.dropVectors(docId) > 0) {
       this.prepare("DELETE FROM chunks WHERE document_id = ?").run(docId);
     }
   }
