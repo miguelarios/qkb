@@ -322,7 +322,7 @@ describe("concurrent tool calls", () => {
     for (const o of out) expect(o.result[0].document_id).toBe(ID1);
   });
 
-  it("refuses the results when a full rebuild starts while a search waits", async () => {
+  it("still answers a search that was waiting when a full rebuild started", async () => {
     const model = hold(embedder, "embedQuery");
     const slow = call(client, "search", { query: "traefik" });
     await vi.waitFor(() => expect(model.seen.active).toBe(1));
@@ -330,7 +330,35 @@ describe("concurrent tool calls", () => {
     new Storage(writer).markIngestInProgress();
     writer.close();
     model.release();
-    expect((await slow).error).toContain("index rebuild in progress");
+    expect((await slow).result[0].document_id).toBe(ID1);
+    expect((await call(client, "search", { query: "traefik" })).error).toContain(
+      "index rebuild in progress",
+    );
+  });
+
+  it("searches queued for the embedder have not queried the index yet", async () => {
+    const prepare = vi.spyOn(ctx.conn, "prepare");
+    const model = hold(embedder, "embedQuery");
+    const queued = [1, 2, 3, 4].map(() => call(client, "search", { query: "traefik" }));
+    await vi.waitFor(() => expect(model.seen.active).toBe(1));
+    await call(client, "status");
+    expect(prepare.mock.calls.filter(([sql]) => sql.includes("MATCH"))).toEqual([]);
+    model.release();
+    for (const out of await Promise.all(queued)) expect(out.result[0].document_id).toBe(ID1);
+  });
+
+  it("few reranking searches start at once, and they hold up no other search", async () => {
+    const ranking = hold(reranker, "rank");
+    const embedQuery = vi.spyOn(FakeProvider.prototype, "embedQuery");
+    const slow = Array.from({ length: 8 }, () =>
+      call(client, "search", { query: "traefik", rerank: true }),
+    );
+    await vi.waitFor(() => expect(embedQuery).toHaveBeenCalledTimes(3));
+    expect((await call(client, "search", { query: "traefik" })).result[0].document_id).toBe(ID1);
+    expect(embedQuery).toHaveBeenCalledTimes(4); // 3 reranking, 1 plain
+    ranking.release();
+    for (const out of await Promise.all(slow)) expect(out.result[0].document_id).toBe(ID1);
+    expect(ranking.seen.started).toBe(8);
   });
 
   it("closeWhenIdle waits for calls in flight and calls that arrive meanwhile", async () => {

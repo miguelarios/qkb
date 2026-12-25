@@ -98,7 +98,12 @@ export async function executeSearch(
   tier: string,
   extras: SearchExtras = {},
 ): Promise<HydratedResult[]> {
-  assertNoRebuild(conn);
+  if (new Storage(conn).isIngestInProgress()) {
+    throw new SearchValidationError(
+      "index rebuild in progress or interrupted — re-run `qkb ingest --full` " +
+        "to finish re-embedding before searching",
+    );
+  }
   const resolvedLimit = limit ?? cfg.defaultLimit;
   if (resolvedLimit < 1) {
     throw new SearchValidationError(`limit must be >= 1, got ${resolvedLimit}`);
@@ -126,8 +131,6 @@ export async function executeSearch(
   const reranker = extras.reranker ?? null;
   const fetchN = reranker ? Math.max(resolvedLimit, cfg.rerankCandidates) : resolvedLimit;
   let ranked = await runSearch(conn, cfg, provider, query, scoped, fetchN, tier, variants);
-  // A rebuild may have started while this search waited for a model.
-  assertNoRebuild(conn);
   if (reranker && ranked.length > 0) {
     try {
       ranked = await rerank(conn, reranker, query, ranked);
@@ -136,15 +139,6 @@ export async function executeSearch(
     }
   }
   return hydrate(conn, ranked.slice(0, resolvedLimit), undefined, cfg.siblingFields ?? []);
-}
-
-function assertNoRebuild(conn: Database.Database): void {
-  if (new Storage(conn).isIngestInProgress()) {
-    throw new SearchValidationError(
-      "index rebuild in progress or interrupted — re-run `qkb ingest --full` " +
-        "to finish re-embedding before searching",
-    );
-  }
 }
 
 function errorMessage(e: unknown): string {

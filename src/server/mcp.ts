@@ -29,8 +29,8 @@
  *    transaction around an `await` would need a lock again.
  *  - Index changes: the stages of one search may see different commits (the
  *    watch loop, or a `qkb` command, writes through its own connection).
- *    `hydrate` skips notes deleted meanwhile, and `executeSearch` checks for
- *    a full rebuild both before and after retrieval.
+ *    `hydrate` skips notes deleted meanwhile. A full rebuild refuses searches
+ *    that start after it; one already waiting for a model still answers.
  *
  * Shutdown waits for the calls in flight (`closeWhenIdle`).
  */
@@ -79,6 +79,29 @@ export function makeLock(): Lock {
       () => undefined,
     );
     return run;
+  };
+}
+
+/** Reranking searches in progress at once. Each holds its candidates' text while
+ * it waits for the reranker, so a pile of them would hold a lot of memory. The
+ * reranker takes one at a time anyway; the others get theirs ready meanwhile,
+ * and a search that also expands has a third model to wait for. */
+const RERANK_SEARCHES = 3;
+
+/** Runs at most `n` calls at once and starts the rest in arrival order. */
+function makeSlots(n: number): Lock {
+  let free = n;
+  const waiting: (() => void)[] = [];
+  return async (fn) => {
+    if (free > 0) free--;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift(); // hands its slot over
+      if (next) next();
+      else free++;
+    }
   };
 }
 
@@ -132,6 +155,8 @@ export interface QkbContext {
   /** Built up front but load their models only on first use. */
   reranker: Reranker;
   expander: QueryExpander;
+  /** Run a reranking search once fewer than RERANK_SEARCHES are running. */
+  rerankSlot: Lock;
   /** Run a tool body, counting it as in flight until it settles. */
   track: <T>(fn: () => T | Promise<T>) => Promise<T>;
   close(): void;
@@ -154,6 +179,7 @@ export async function createContext(cfg?: Config): Promise<QkbContext> {
     provider,
     reranker,
     expander,
+    rerankSlot: makeSlots(RERANK_SEARCHES),
     track(fn) {
       const run = (async () => fn())();
       inFlight.add(run);
@@ -221,7 +247,7 @@ function searchToolDescription(cfg: Config): string {
  * provider open (the HTTP transport makes one server per request).
  */
 export function createMcpServer(ctx: QkbContext): McpServer {
-  const { cfg: cfgObj, conn, provider, reranker, expander, track } = ctx;
+  const { cfg: cfgObj, conn, provider, reranker, expander, rerankSlot, track } = ctx;
   const server = new McpServer({ name: "qkb", version: readVersion() });
 
   server.registerTool(
@@ -246,8 +272,9 @@ export function createMcpServer(ctx: QkbContext): McpServer {
     },
     async (args) => {
       return track(async () => {
-        try {
-          const results = await executeSearch(
+        const useReranker = args.rerank ?? cfgObj.rerankEnabled;
+        const search = () =>
+          executeSearch(
             conn,
             cfgObj,
             provider,
@@ -266,11 +293,13 @@ export function createMcpServer(ctx: QkbContext): McpServer {
             args.limit ?? null,
             "hybrid",
             {
-              reranker: (args.rerank ?? cfgObj.rerankEnabled) ? reranker : null,
+              reranker: useReranker ? reranker : null,
               expander: (args.expand ?? cfgObj.expansionEnabled) ? expander : null,
               onWarning: (m) => process.stderr.write(`qkb: ${m}\n`),
             },
           );
+        try {
+          const results = await (useReranker ? rerankSlot(search) : search());
           // `matched_text` may internally carry searchBm25's control-char
           // match markers (issue #14 critical fix — bracket-sniffing broke
           // on markdown checklists/wikilinks; see bm25.ts's module

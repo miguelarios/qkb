@@ -12,7 +12,7 @@
 import { parse } from "node:path";
 import type { Config } from "../config.js";
 import type { DownloadProgressFn } from "../embed/models.js";
-import { ensureModel } from "../embed/models.js";
+import { ensureModel, loadGguf } from "../embed/models.js";
 import { words } from "./rerank.js";
 
 export interface QueryVariant {
@@ -103,22 +103,22 @@ export class LlamaExpander implements QueryExpander {
         undefined,
         this.onDownloadProgress,
       );
-      const { getLlama, LlamaChatSession } = await import("node-llama-cpp");
-      const llama = await getLlama();
-      const model = await llama.loadModel({ modelPath, gpuLayers: "auto" });
-      const context = await model.createContext({
-        contextSize: Math.min(model.trainContextSize, EXPAND_CONTEXT_SIZE),
+      const { LlamaChatSession } = await import("node-llama-cpp");
+      return loadGguf(modelPath, async (model, llama) => {
+        const context = await model.createContext({
+          contextSize: Math.min(model.trainContextSize, EXPAND_CONTEXT_SIZE),
+        });
+        const session = new LlamaChatSession({ contextSequence: context.getSequence() });
+        const grammar = await llama.createGrammar({ grammar: GRAMMAR });
+        return {
+          session: session as unknown as SessionLike,
+          grammar,
+          dispose: async () => {
+            await context.dispose();
+            await model.dispose();
+          },
+        };
       });
-      const session = new LlamaChatSession({ contextSequence: context.getSequence() });
-      const grammar = await llama.createGrammar({ grammar: GRAMMAR });
-      return {
-        session: session as unknown as SessionLike,
-        grammar,
-        dispose: async () => {
-          await context.dispose();
-          await model.dispose();
-        },
-      };
     })().catch((e: unknown) => {
       this.loading = undefined;
       throw e;
