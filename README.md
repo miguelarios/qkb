@@ -332,9 +332,9 @@ environment yourself, or only 3 are read at once. A value you set is kept.
 `ingest` skips a note without opening it while its file's size, modification
 time, change time (ctime) and inode are what they were when it was last read. A
 new or edited note is read once more in the next pass before it is skipped, and
-every note is read again once an hour, whatever its file says. In watch mode
-these reads are spread out: with the default interval, each pass reads about one
-note in twelve. A `qkb ingest` that runs less often than once an hour, by hand
+every note gets a turn once an hour to be read again by the next pass, whatever
+its file says. In watch mode the turns are spread out: with the default interval,
+each pass reads about one note in twelve. A `qkb ingest` that runs less often than once an hour, by hand
 or from cron, therefore reads every note. So does every pass on a mount that
 keeps no change times of its own, such as FAT, sshfs or rclone, and
 `qkb ingest --full` always.
