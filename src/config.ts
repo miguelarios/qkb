@@ -13,6 +13,9 @@ export interface Config {
   embeddingModel: string;
   embeddingDim: number;
   ollamaHost: string;
+  /** How long Ollama keeps the model loaded after a request. Null: not sent,
+   * so the server's own setting (OLLAMA_KEEP_ALIVE) applies. */
+  ollamaKeepAlive: string | number | null;
   embeddingDocTemplate: string | null;
   embeddingQueryTemplate: string | null;
   localGgufRepo: string;
@@ -217,6 +220,20 @@ function num(v: unknown, where: string): number {
   return n;
 }
 
+/** Ollama's `keep_alive`: a number of seconds, or a Go duration ("24h",
+ * "1h30m"); negative means forever. Ollama rejects a number in quotes, so one
+ * becomes a number here. Empty means unset. */
+function keepAlive(v: unknown, where: string): string | number | null {
+  const s = typeof v === "string" ? v.trim() : v;
+  if (s === "") return null;
+  const n = typeof s === "string" ? Number(s) : s;
+  if (typeof n === "number" && Number.isFinite(n)) return n;
+  if (typeof s === "string" && /^[-+]?((\d+\.?\d*|\.\d+)(ns|us|µs|ms|s|m|h))+$/.test(s)) return s;
+  throw new Error(
+    `config: ${where} must be a duration such as "30m" or "24h", a number of seconds, or -1 (forever); got ${JSON.stringify(v)}`,
+  );
+}
+
 // (section, key, Config property, caster)
 type FileEntry = [string, string, keyof Config, (val: unknown, where: string) => unknown];
 
@@ -228,6 +245,7 @@ const FILE_MAP: FileEntry[] = [
   ["embedding", "model", "embeddingModel", str],
   ["embedding", "dimension", "embeddingDim", num],
   ["embedding", "ollama_host", "ollamaHost", str],
+  ["embedding", "ollama_keep_alive", "ollamaKeepAlive", keepAlive],
   ["embedding", "doc_template", "embeddingDocTemplate", optStr],
   ["embedding", "query_template", "embeddingQueryTemplate", optStr],
   ["embedding", "local_gguf_repo", "localGgufRepo", str],
@@ -341,6 +359,7 @@ const ENV_MAP: EnvEntry[] = [
   ["QKB_EMBEDDING_MODEL", "embeddingModel", (v) => String(v)],
   ["QKB_EMBEDDING_DIM", "embeddingDim", (v) => Number(v)],
   ["QKB_OLLAMA_HOST", "ollamaHost", (v) => String(v)],
+  ["QKB_OLLAMA_KEEP_ALIVE", "ollamaKeepAlive", (v) => keepAlive(v, "QKB_OLLAMA_KEEP_ALIVE")],
   ["QKB_EMBEDDING_DOC_TEMPLATE", "embeddingDocTemplate", (v) => (v ? String(v) : null)],
   ["QKB_EMBEDDING_QUERY_TEMPLATE", "embeddingQueryTemplate", (v) => (v ? String(v) : null)],
   ["QKB_LOCAL_GGUF_REPO", "localGgufRepo", (v) => String(v)],
@@ -378,6 +397,7 @@ export function loadConfig(
     embeddingModel: "embeddinggemma-300M-Q8_0",
     embeddingDim: 768,
     ollamaHost: "http://localhost:11434",
+    ollamaKeepAlive: null,
     embeddingDocTemplate: null,
     embeddingQueryTemplate: null,
     localGgufRepo: "ggml-org/embeddinggemma-300M-GGUF",

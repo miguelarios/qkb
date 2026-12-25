@@ -814,6 +814,7 @@ embedding:
   model: embeddinggemma-300M-Q8_0     # for ollama: e.g. embeddinggemma
   dimension: 768
   ollama_host: http://localhost:11434
+  # ollama_keep_alive: 24h            # optional; unset = the Ollama server's own setting
   local_gguf_repo: ggml-org/embeddinggemma-300M-GGUF
   local_gguf_file: embeddinggemma-300M-Q8_0.gguf
   model_cache_dir: ~/.cache/qkb/models

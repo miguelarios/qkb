@@ -107,7 +107,14 @@ embedding:
   model: embeddinggemma
   dimension: 768
   ollama_host: http://localhost:11434
+  # ollama_keep_alive: 24h
 ```
+
+Ollama unloads a model after 5 idle minutes by default, so the next search
+waits for it to load again. `ollama_keep_alive` keeps it loaded longer (and
+its memory in use): a duration (`30m`, `24h`), a number of seconds, or `-1`
+for forever. It overrides the server's `OLLAMA_KEEP_ALIVE`; leave it out to
+use the server's setting.
 
 ```yaml
 # ~/.config/qkb/config.yaml — openai-compatible
@@ -151,6 +158,7 @@ embedding:
   model: embeddinggemma-300M-Q8_0
   dimension: 768
   ollama_host: http://localhost:11434
+  # ollama_keep_alive: 24h                             # optional; unset = the Ollama server's own setting
   local_gguf_repo: ggml-org/embeddinggemma-300M-GGUF
   local_gguf_file: embeddinggemma-300M-Q8_0.gguf
   model_cache_dir: ~/.cache/qkb/models
@@ -239,6 +247,7 @@ Only the keys below have a `QKB_*` environment-variable override — `chunking`,
 | `embedding.model` | `QKB_EMBEDDING_MODEL` |
 | `embedding.dimension` | `QKB_EMBEDDING_DIM` |
 | `embedding.ollama_host` | `QKB_OLLAMA_HOST` |
+| `embedding.ollama_keep_alive` | `QKB_OLLAMA_KEEP_ALIVE` |
 | `embedding.doc_template` | `QKB_EMBEDDING_DOC_TEMPLATE` |
 | `embedding.query_template` | `QKB_EMBEDDING_QUERY_TEMPLATE` |
 | `embedding.local_gguf_repo` | `QKB_LOCAL_GGUF_REPO` |
