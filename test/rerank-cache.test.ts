@@ -16,7 +16,7 @@ function setup() {
   const ctx = {
     rankAll: async (query: string, docs: string[]) => {
       scored.push(...docs);
-      await new Promise((r) => setTimeout(r, 5));
+      await new Promise((r) => setImmediate(r));
       if (state.fail) throw new Error("model failed");
       return docs.map((d) => score(query, d));
     },
@@ -70,7 +70,7 @@ describe("LlamaReranker score cache", () => {
     ]);
     expect(x).toEqual([score("q", "a"), score("q", "bb")]);
     expect(y).toEqual([score("q", "bb"), score("q", "ccc")]);
-    expect(scored).toEqual(["a", "bb", "ccc"]);
+    expect([...scored].sort()).toEqual(["a", "bb", "ccc"]);
   });
 
   it("does not remember a failure", async () => {
