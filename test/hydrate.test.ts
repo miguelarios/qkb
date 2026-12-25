@@ -323,4 +323,68 @@ describe("search/hydrate", () => {
       expect(hydrate(conn, [[HUB, 1, null]], null)[0]?.related).toHaveLength(12);
     });
   });
+
+  // SQLite allows 32,766 bound variables per statement; these used to bind
+  // four per link target, one per document and one per document name.
+  describe("more items than SQLite allows bound variables", () => {
+    const link = (docId: string, targets: string[]) => {
+      const insert = conn.prepare(
+        "INSERT INTO links (document_id, target, position) VALUES (?,?,?)",
+      );
+      conn.transaction(() => {
+        targets.forEach((t, i) => {
+          insert.run(docId, t, i);
+        });
+      })();
+    };
+
+    it("resolves every link of a note with 9,000 distinct targets", async () => {
+      await ingestOne(conn, provider, makeNote({ id: ID_A, title: "Hub", filePath: "Hub.md" }));
+      await ingestOne(conn, provider, makeNote({ id: ID_B, title: "Beta", filePath: "b.md" }));
+      await ingestOne(conn, provider, makeNote({ id: ID_C, title: "Gamma", filePath: "c.md" }));
+      const missing = Array.from({ length: 9000 }, (_, i) => `missing ${i}`);
+      link(ID_A, ["gamma", ...missing, "beta"]);
+      const [hub] = hydrate(conn, [[ID_A, 1, null]], null);
+      expect(hub?.related.map((r) => [r.document_id, r.relation])).toEqual([
+        [ID_C, "links_to"],
+        [ID_B, "links_to"],
+      ]);
+    });
+
+    it("hydrates 33,000 results", () => {
+      const insert = conn.prepare(
+        "INSERT INTO documents (id, type, effective_date, created_at, file_path, content_hash, title) " +
+          "VALUES (?, 'note', '2026-01-01', '2026-01-01', ?, 'h', ?)",
+      );
+      const ids = Array.from({ length: 33_000 }, (_, i) => `d${i}`);
+      conn.transaction(() => {
+        for (const id of ids) insert.run(id, `${id}.md`, `Title ${id}`);
+      })();
+      const out = hydrate(
+        conn,
+        ids.map((id) => [id, 1, null]),
+      );
+      expect(out.map((r) => r.document_id)).toEqual(ids);
+    });
+  });
+
+  it("lists a note once per link target even when several of its names match", async () => {
+    await ingestOne(conn, provider, makeNote({ id: ID_A, title: "Hub", filePath: "Hub.md" }));
+    for (const [id, dir] of [
+      [ID_C, "x"],
+      [ID_B, "y"],
+    ] as const) {
+      // File name, title and alias are all "readme".
+      await ingestOne(
+        conn,
+        provider,
+        makeNote({ id, title: "README", aliases: ["Readme"], filePath: `${dir}/README.md` }),
+      );
+    }
+    conn
+      .prepare("INSERT INTO links (document_id, target, position) VALUES (?,?,0)")
+      .run(ID_A, "readme");
+    const [hub] = hydrate(conn, [[ID_A, 1, null]], null);
+    expect(hub?.related.map((r) => r.document_id).sort()).toEqual([ID_B, ID_C]);
+  });
 });

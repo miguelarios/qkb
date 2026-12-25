@@ -13,7 +13,6 @@
  */
 
 import type Database from "better-sqlite3";
-import { placeholders } from "../db/schema.js";
 import { firstMatchLine } from "./bm25.js";
 import type { RankedResult } from "./hybrid.js";
 
@@ -126,6 +125,11 @@ interface DocumentRow {
   body_line: number | null;
 }
 
+/** `<column> IN_LIST` with the whole list bound as one JSON parameter
+ * (`JSON.stringify(list)`): a `?` per item fails above SQLite's 32,766
+ * bound-variable limit, which a large result set or a link-heavy note hits. */
+const IN_LIST = "IN (SELECT value FROM json_each(?))";
+
 type RefRow = Pick<DocumentRow, "id" | "title" | "type" | "file_path" | "vault_name">;
 
 function batchDocRows(conn: Database.Database, docIds: string[]): Map<string, DocumentRow> {
@@ -134,8 +138,8 @@ function batchDocRows(conn: Database.Database, docIds: string[]): Map<string, Do
     return byId;
   }
   const rows = conn
-    .prepare(`SELECT * FROM documents WHERE id IN (${placeholders(docIds.length)})`)
-    .all(...docIds) as DocumentRow[];
+    .prepare(`SELECT * FROM documents WHERE id ${IN_LIST}`)
+    .all(JSON.stringify(docIds)) as DocumentRow[];
   for (const r of rows) {
     byId.set(r.id, r);
   }
@@ -153,9 +157,9 @@ function batchChunks(conn: Database.Database, docIds: string[]): Map<string, Chu
   const rows = conn
     .prepare(
       "SELECT document_id, chunk_text, start_line FROM chunks " +
-        `WHERE document_id IN (${placeholders(docIds.length)}) ORDER BY chunk_index`,
+        `WHERE document_id ${IN_LIST} ORDER BY chunk_index`,
     )
-    .all(...docIds) as (ChunkLines & { document_id: string })[];
+    .all(JSON.stringify(docIds)) as (ChunkLines & { document_id: string })[];
   for (const r of rows) {
     const list = byDoc.get(r.document_id) ?? [];
     list.push(r);
@@ -203,10 +207,8 @@ function batchTags(conn: Database.Database, docIds: string[]): Map<string, strin
     return tagsByDoc;
   }
   const rows = conn
-    .prepare(
-      `SELECT document_id, tag FROM tags WHERE document_id IN (${placeholders(docIds.length)}) ORDER BY tag`,
-    )
-    .all(...docIds) as { document_id: string; tag: string }[];
+    .prepare(`SELECT document_id, tag FROM tags WHERE document_id ${IN_LIST} ORDER BY tag`)
+    .all(JSON.stringify(docIds)) as { document_id: string; tag: string }[];
   for (const r of rows) {
     tagsByDoc.get(r.document_id)?.push(r.tag);
   }
@@ -224,10 +226,8 @@ function linkNames(conn: Database.Database, docs: DocumentRow[]): Map<string, Se
   }
   if (docs.length > 0) {
     const rows = conn
-      .prepare(
-        `SELECT document_id, alias FROM aliases WHERE document_id IN (${placeholders(docs.length)})`,
-      )
-      .all(...docs.map((d) => d.id)) as { document_id: string; alias: string }[];
+      .prepare(`SELECT document_id, alias FROM aliases WHERE document_id ${IN_LIST}`)
+      .all(JSON.stringify(docs.map((d) => d.id))) as { document_id: string; alias: string }[];
     for (const r of rows) names.get(r.document_id)?.add(r.alias.toLowerCase());
   }
   for (const set of names.values()) set.delete("");
@@ -242,21 +242,22 @@ function resolveTargets(
 ): Map<string, RefRow[]> {
   const out = new Map<string, RefRow[]>();
   if (targets.length === 0) return out;
-  const marks = placeholders(targets.length);
+  const list = JSON.stringify(targets);
   const rows = conn
     .prepare(
       `SELECT d.id, d.title, d.type, d.file_path, d.vault_name, k.key AS key FROM (
-         SELECT id, stem_key AS key FROM documents WHERE stem_key IN (${marks})
-         UNION SELECT id, path_key FROM documents WHERE path_key IN (${marks})
-         UNION SELECT id, lower(title) FROM documents WHERE lower(title) IN (${marks})
-         UNION SELECT document_id, lower(alias) FROM aliases WHERE lower(alias) IN (${marks})
+         SELECT id, stem_key AS key FROM documents WHERE stem_key ${IN_LIST}
+         UNION SELECT id, path_key FROM documents WHERE path_key ${IN_LIST}
+         UNION SELECT id, lower(title) FROM documents WHERE lower(title) ${IN_LIST}
+         UNION SELECT document_id, lower(alias) FROM aliases WHERE lower(alias) ${IN_LIST}
        ) k JOIN documents d ON d.id = k.id WHERE d.vault_name = ?`,
     )
-    .all(...targets, ...targets, ...targets, ...targets, vault) as (RefRow & { key: string })[];
+    .all(list, list, list, list, vault) as (RefRow & { key: string })[];
   for (const r of rows) {
-    const list = out.get(r.key) ?? [];
-    if (!list.some((x) => x.id === r.id)) list.push(r);
-    out.set(r.key, list);
+    // UNION has already dropped repeats of the same (id, key).
+    const refs = out.get(r.key);
+    if (refs) refs.push(r);
+    else out.set(r.key, [r]);
   }
   return out;
 }
@@ -277,19 +278,19 @@ export function relatedNotes(
 ): Map<string, RelatedNote[]> {
   const out = new Map<string, RelatedNote[]>();
   if (docs.length === 0) return out;
-  const ids = docs.map((d) => d.id);
-  const idMarks = placeholders(ids.length);
+  const ids = JSON.stringify(docs.map((d) => d.id));
   const names = linkNames(conn, docs);
 
   // Outgoing links.
   const outRows = conn
-    .prepare(
-      `SELECT document_id, target FROM links WHERE document_id IN (${idMarks}) ORDER BY position`,
-    )
-    .all(...ids) as { document_id: string; target: string }[];
+    .prepare(`SELECT document_id, target FROM links WHERE document_id ${IN_LIST} ORDER BY position`)
+    .all(ids) as { document_id: string; target: string }[];
   const outgoing = new Map<string, string[]>();
-  for (const r of outRows)
-    outgoing.set(r.document_id, [...(outgoing.get(r.document_id) ?? []), r.target]);
+  for (const r of outRows) {
+    const targets = outgoing.get(r.document_id);
+    if (targets) targets.push(r.target);
+    else outgoing.set(r.document_id, [r.target]);
+  }
 
   // Backlinks: links whose target is one of a result's names.
   const allNames = [...new Set([...names.values()].flatMap((s) => [...s]))];
@@ -300,19 +301,17 @@ export function relatedNotes(
           .prepare(
             `SELECT l.target, d.id, d.title, d.type, d.file_path, d.vault_name
                FROM links l JOIN documents d ON d.id = l.document_id
-              WHERE l.target IN (${placeholders(allNames.length)}) ORDER BY d.title`,
+              WHERE l.target ${IN_LIST} ORDER BY d.title`,
           )
-          .all(...allNames) as (RefRow & { target: string })[]);
+          .all(JSON.stringify(allNames)) as (RefRow & { target: string })[]);
 
   // Sibling fields: item (lowercased) -> notes carrying it, per field.
   const myItems = new Map<string, Map<string, string[]>>(); // field -> doc -> items
   const byItem = new Map<string, Map<string, (RefRow & { item: string })[]>>();
   for (const field of siblingFields) {
     const rows = conn
-      .prepare(
-        `SELECT document_id, value FROM metadata WHERE key = ? AND document_id IN (${idMarks})`,
-      )
-      .all(field, ...ids) as { document_id: string; value: string }[];
+      .prepare(`SELECT document_id, value FROM metadata WHERE key = ? AND document_id ${IN_LIST}`)
+      .all(field, ids) as { document_id: string; value: string }[];
     const perDoc = new Map(rows.map((r) => [r.document_id, splitItems(r.value)]));
     myItems.set(field, perDoc);
     const wanted = new Set([...perDoc.values()].flat().map((v) => v.toLowerCase()));
