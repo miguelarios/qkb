@@ -71,6 +71,8 @@ export interface IngestOptions {
    * `ingest_in_progress` sentinel, and the vector-table rebuild on `--full`. */
   provider?: EmbeddingProvider | null;
   /** Re-chunk and re-upsert every note, ignoring the stat and content-hash fast paths.
+   * No stored vector is kept, so the next `embedPending` recomputes them all:
+   * the index cannot tell that `doc_template` or a model's weights changed.
    * With a provider, also rebuilds+re-embeds the whole vault under the
    * provider's (possibly new) model/dim. */
   full?: boolean;
@@ -459,7 +461,7 @@ export async function ingestVault(
     }
     // Structural pass (provider === null): no embeddings — `qkb embed` fills
     // vectors in later. Inline-embed pass: vectors written alongside chunks.
-    vaultStorage.upsert(note, chash, chunks, embeddings);
+    vaultStorage.upsert(note, chash, chunks, embeddings, !full);
     if (stored === null || full) stats.indexed++;
     else stats.updated++;
   }
@@ -548,10 +550,10 @@ export async function ingestVault(
     // Every chunk still without a vector — new notes from the structural
     // pass, unchanged notes a previous run left pending, notes whose
     // declared fields changed — is looked up in the source databases.
-    const found: [number, number[]][] = [];
+    const found: [number, string, number[]][] = [];
     for (const r of storage.pendingChunkRows()) {
       const v = importFrom.lookup(r.documentId, r.fieldsText, r.chunkText);
-      if (v !== null) found.push([r.id, v]);
+      if (v !== null) found.push([r.id, embeddingText(r.fieldsText, r.chunkText), v]);
     }
     if (found.length > 0) {
       if (provider === null && storage.storedEmbeddingConfig() === null) {
@@ -559,10 +561,11 @@ export async function ingestVault(
         // model change instead of mixing vectors (checked above to match).
         storage.commitEmbeddingConfig(importFrom.modelName, importFrom.dimension);
       }
+      let written = 0;
       for (let start = 0; start < found.length; start += 500) {
-        storage.writeVectors(found.slice(start, start + 500));
+        written += storage.writeVectors(found.slice(start, start + 500));
       }
-      stats.vectorsImported = (stats.vectorsImported ?? 0) + found.length;
+      stats.vectorsImported = (stats.vectorsImported ?? 0) + written;
     }
   }
 
@@ -584,7 +587,12 @@ export async function ingestVault(
  * Compute vectors for chunks that don't have one yet (the second phase,
  * driven by `qkb embed`). Resumable: each batch is committed, so an
  * interruption keeps its progress and a re-run continues from the remaining
- * `pendingChunks()`. Returns the number of chunks embedded.
+ * `pendingChunks()`. Returns the number of vectors stored.
+ *
+ * The work list is read once, so the loop always ends. A chunk that another
+ * process changed or removed meanwhile gets no vector (see `writeVectors`):
+ * it counts as done for `onProgress` but not in the returned number, and what
+ * replaced it is left for the next run.
  *
  * Model/dim consistency: vectors from different models are not mixable, so a
  * plain run refuses when the configured model/dim differs from what produced
@@ -621,6 +629,7 @@ export async function embedPending(
   const pending = storage.pendingChunks();
   const total = pending.length;
   let done = 0;
+  let written = 0;
   for (let start = 0; start < total; start += batchSize) {
     if (signal) {
       // See ingestVault's equivalent yield for why this is needed even
@@ -635,9 +644,11 @@ export async function embedPending(
     }
     const batch = pending.slice(start, start + batchSize);
     const vectors = await provider.embed(batch.map(([, text]) => text));
-    storage.writeVectors(batch.map(([cid], i) => [cid, vectors[i] as number[]]));
+    written += storage.writeVectors(
+      batch.map(([cid, text], i) => [cid, text, vectors[i] as number[]]),
+    );
     done += batch.length;
     onProgress?.(done, total, null);
   }
-  return done;
+  return written;
 }

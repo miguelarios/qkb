@@ -347,8 +347,18 @@ export class Storage {
    * transaction. When `embeddings` is omitted/null the chunks are stored
    * WITHOUT vectors — the structural-only `qkb ingest` pass, so keyword/BM25
    * search works immediately and `qkb embed` fills vectors in later. When
-   * given, vectors are written inline (one per chunk). */
-  upsert(note: ParsedNote, chash: string, chunks: Chunk[], embeddings?: number[][] | null): void {
+   * given, vectors are written inline (one per chunk).
+   *
+   * With `reuseVectors` (and no `embeddings`), a chunk whose embedded text is
+   * unchanged keeps its id, and with it the vector it already has (see
+   * `storedChunks`), so an edit re-embeds only the chunks it touched. */
+  upsert(
+    note: ParsedNote,
+    chash: string,
+    chunks: Chunk[],
+    embeddings?: number[][] | null,
+    reuseVectors = false,
+  ): void {
     const vecs: (number[] | null)[] = embeddings != null ? [...embeddings] : chunks.map(() => null);
     if (vecs.length !== chunks.length) {
       throw new Error(
@@ -356,18 +366,28 @@ export class Storage {
       );
     }
     const tx = this.conn.transaction(() => {
-      this.deleteChunks(note.id);
+      const stored =
+        reuseVectors && embeddings == null ? this.storedChunks(note) : new Map<string, number[]>();
+      // The nth chunk with a given text takes over the nth stored one.
+      const uses = new Map<string, number>();
+      const ids = chunks.map(({ text }) => {
+        const n = uses.get(text) ?? 0;
+        uses.set(text, n + 1);
+        return stored.get(text)?.[n] ?? null;
+      });
+      this.deleteChunks(note.id, new Set(ids));
       this.writeDocRow(note, chash, this.writeFtsRow(note));
       this.writeTagsAndMetadata(note, metadataHash(note, this.vaultName));
       const insertChunk = this.prepare(
-        "INSERT INTO chunks (document_id, chunk_index, chunk_text, token_count, start_line, end_line) " +
-          "VALUES (?,?,?,?,?,?)",
+        "INSERT INTO chunks (id, document_id, chunk_index, chunk_text, token_count, start_line, end_line) " +
+          "VALUES (?,?,?,?,?,?,?)",
       );
       const insertVec = this.prepare("INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?,?)");
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i] as Chunk;
         const vec = vecs[i] as number[] | null;
         const cur = insertChunk.run(
+          ids[i], // null: a new id
           note.id,
           chunk.index,
           chunk.text,
@@ -381,10 +401,47 @@ export class Storage {
           // number bind (better-sqlite3 binds it as REAL). See
           // src/db/schema.ts connect() docstring.
           insertVec.run(BigInt(cur.lastInsertRowid as number), new Float32Array(vec));
+        } else if (ids[i] === null) {
+          // One more copy of a text the note already had: copy its vector.
+          const twin = stored.get(chunk.text)?.[0];
+          if (twin !== undefined) {
+            this.conn
+              .prepare(
+                "INSERT INTO chunks_vec (chunk_id, embedding) " +
+                  "SELECT ?, embedding FROM chunks_vec WHERE chunk_id = ?",
+              )
+              .run(BigInt(cur.lastInsertRowid), BigInt(twin));
+          }
         }
       }
     });
-    tx();
+    // Takes the write lock up front: the transaction reads before it writes,
+    // and SQLite fails such a transaction at once, without waiting out
+    // busy_timeout, if another process committed in between.
+    tx.immediate();
+  }
+
+  /** Ids of the note's stored chunks whose vectors still fit, by chunk text,
+   * in chunk order. What is embedded is `embeddingText(fields_text,
+   * chunk_text)`, so none fit once the note's declared fields changed. None
+   * are trusted either while an inline `--full` re-embed is unfinished: the
+   * index then mixes vectors from before and after it. */
+  private storedChunks(note: ParsedNote): Map<string, number[]> {
+    const rows = this.conn
+      .prepare(
+        "SELECT c.id AS id, c.chunk_text AS text FROM chunks c " +
+          "JOIN documents d ON d.id = c.document_id " +
+          "WHERE c.document_id = ? AND d.fields_text = ? ORDER BY c.chunk_index",
+      )
+      .all(note.id, renderFields(note.fields ?? {})) as { id: number; text: string }[];
+    const byText = new Map<string, number[]>();
+    if (rows.length === 0 || this.isIngestInProgress()) return byText;
+    for (const { id, text } of rows) {
+      const ids = byText.get(text);
+      if (ids) ids.push(id);
+      else byText.set(text, [id]);
+    }
+    return byText;
   }
 
   /** (chunk_id, text to embed) for chunks that don't have a vector yet —
@@ -408,22 +465,38 @@ export class Storage {
       .all() as { id: number; documentId: string; chunkText: string; fieldsText: string }[];
   }
 
-  /** Insert embeddings for the given chunk ids in one transaction. Each call
-   * commits, so an interrupted `qkb embed` keeps the vectors it already
-   * wrote and a re-run resumes from `pendingChunks()`. */
-  writeVectors(rows: [number, number[]][]): void {
+  /** Insert vectors, given as (chunk_id, embedded text, vector), in one
+   * transaction. Each call commits, so an interrupted `qkb embed` keeps the
+   * vectors it already wrote and a re-run resumes from `pendingChunks()`.
+   *
+   * Another process may have re-ingested the note while the model was busy. A
+   * chunk that is gone, or whose text to embed is no longer the one given, is
+   * skipped and so stays pending. (Ids are AUTOINCREMENT: a deleted chunk's id
+   * never comes back for other content.) It may also have embedded the same
+   * chunk: the vector already there is kept. Returns the number written. */
+  writeVectors(rows: [number, string, number[]][]): number {
     if (rows.length === 0) {
-      return;
+      return 0;
     }
+    const current = this.conn.prepare(
+      "SELECT c.chunk_text AS chunkText, d.fields_text AS fieldsText " +
+        "FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id = ? " +
+        "AND NOT EXISTS (SELECT 1 FROM chunks_vec v WHERE v.chunk_id = c.id)",
+    );
     const insertVec = this.conn.prepare(
       "INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?,?)",
     );
     const tx = this.conn.transaction(() => {
-      for (const [cid, vec] of rows) {
+      let written = 0;
+      for (const [cid, text, vec] of rows) {
+        const now = current.get(cid) as { chunkText: string; fieldsText: string } | undefined;
+        if (now === undefined || embeddingText(now.fieldsText, now.chunkText) !== text) continue;
         insertVec.run(BigInt(cid), new Float32Array(vec));
+        written++;
       }
+      return written;
     });
-    tx();
+    return tx.immediate(); // reads before it writes, like upsert()
   }
 
   /** Refresh the documents row, FTS metadata columns, tags, and metadata for
@@ -475,13 +548,13 @@ export class Storage {
   /** Delete the vectors of a note's chunks and return how many chunks it has.
    * One statement per chunk: `chunk_id IN (?,?)` makes vec0 read the whole
    * table, `chunk_id = ?` is a lookup. */
-  private dropVectors(docId: string): number {
+  private dropVectors(docId: string, keep: Set<number | null> = new Set()): number {
     const ids = this.prepare("SELECT id FROM chunks WHERE document_id = ?").all(docId) as {
       id: number;
     }[];
     const drop = this.prepare("DELETE FROM chunks_vec WHERE chunk_id = ?");
     // BigInt binds — see the note in upsert() above.
-    for (const { id } of ids) drop.run(BigInt(id));
+    for (const { id } of ids) if (!keep.has(id)) drop.run(BigInt(id));
     return ids.length;
   }
 
@@ -506,8 +579,10 @@ export class Storage {
       .all() as { vault: string; documents: number }[];
   }
 
-  private deleteChunks(docId: string): void {
-    if (this.dropVectors(docId) > 0) {
+  /** Delete a document's chunks and their vectors, except the vectors of
+   * `keepVectors`: chunk ids the caller is about to insert again. */
+  private deleteChunks(docId: string, keepVectors: Set<number | null> = new Set()): void {
+    if (this.dropVectors(docId, keepVectors) > 0) {
       this.prepare("DELETE FROM chunks WHERE document_id = ?").run(docId);
     }
   }
