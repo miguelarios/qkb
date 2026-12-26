@@ -5,6 +5,8 @@ let shared: Promise<Llama> | undefined;
 /** Set once the instance is loaded, when its thread budget can change. */
 let setBudget: ((all: boolean) => void) | undefined;
 let creating = 0;
+let evaluating = 0;
+let minRerankThreads: number | undefined;
 
 /**
  * The one node-llama-cpp instance every local model in this process uses.
@@ -35,12 +37,16 @@ export function sharedLlama(): Promise<Llama> {
       // CPUs already leaves the others free.
       const least = Math.max(1, Math.min(most, total - 1));
       llama.maxThreads = most;
-      if (least < most) {
-        const busy = busyDetector();
-        setBudget = (all) => {
-          llama.maxThreads = all || !busy() ? most : least;
-        };
-      }
+      minRerankThreads = least;
+      const busy = least < most ? busyDetector() : () => false;
+      setBudget = (all) => {
+        const leaveOne = busy();
+        // While calls overlap, one thread more than any of them can hold: a
+        // query embed then starts at once instead of waiting seconds for the
+        // candidate being reranked.
+        if (evaluating > 1 && !all) llama.maxThreads = most + 1;
+        else llama.maxThreads = leaveOne && !all ? least : most;
+      };
     }
     return llama;
   })().catch((e: unknown) => {
@@ -63,6 +69,37 @@ export function sharedLlama(): Promise<Llama> {
 export function fitThreads(): void {
   setBudget?.(creating > 0);
 }
+
+/** Runs one model call. Calls of different models may overlap: they then share
+ * the budget as described in `sharedLlama` and `rerankThreads`. */
+export async function evaluate<T>(run: () => Promise<T>): Promise<T> {
+  evaluating++;
+  try {
+    fitThreads();
+    return await run();
+  } finally {
+    evaluating--;
+    fitThreads(); // a longer call may still be running: no extra thread for it
+  }
+}
+
+/**
+ * The `threads` option for the reranker's context. An evaluation keeps the
+ * threads it starts with, and a candidate takes seconds: without a minimum, one
+ * that starts during a 30 ms query embed would run on a single thread to its
+ * end. With it, the candidate waits for the embed. The budget is never below
+ * this minimum, so the wait always ends.
+ *
+ * The cast: a ranking context hands `threads` to `createContext`, which takes
+ * this form, but its own type only names the number.
+ */
+export function rerankThreads(): number | undefined {
+  if (minRerankThreads === undefined) return undefined;
+  return { ideal: MAX_RERANK_THREADS, min: minRerankThreads } as unknown as number;
+}
+
+/** node-llama-cpp's default for a ranking context. */
+const MAX_RERANK_THREADS = 6;
 
 /** Creates a context with the full budget in place: the budget at creation is
  * the most threads a context will ever use. */
