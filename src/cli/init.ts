@@ -91,6 +91,7 @@ embedding:
   # model: embeddinggemma
   # dimension: 768
   # ollama_host: http://host.docker.internal:11434
+  # ollama_keep_alive: 24h   # keep the model loaded between searches (-1 = forever)
 
   # Any OpenAI-compatible /v1/embeddings endpoint. The API key comes from the
   # QKB_OPENAI_API_KEY environment variable, never from this file.
@@ -105,8 +106,11 @@ embedding:
 #     project: Project this note belongs to
 
 # Seconds between re-index runs (\`qkb mcp --watch\`, \`qkb watch\`).
+# Changed files are also picked up within seconds where the filesystem reports
+# them; \`events: false\` leaves it to the timer alone.
 # watch:
 #   interval: 300
+#   events: true
 
 # Optional local models that re-score results / rewrite queries (slower).
 # rerank:

@@ -455,6 +455,42 @@ search:
     });
   });
 
+  describe("ollama_keep_alive", () => {
+    const load = (value: string, env: Record<string, string> = {}) => {
+      const path = join(testDir, "config.yaml");
+      writeFileSync(path, `embedding:\n  ollama_keep_alive: ${value}\n`);
+      return loadConfig(path, env).ollamaKeepAlive;
+    };
+
+    it("is unset by default, and when empty", () => {
+      expect(loadConfig(join(testDir, "nonexistent.yaml"), {}).ollamaKeepAlive).toBeNull();
+      expect(load("")).toBeNull();
+      expect(load('""')).toBeNull();
+      expect(load("24h", { QKB_OLLAMA_KEEP_ALIVE: "" })).toBeNull();
+    });
+
+    it("takes what Ollama takes, with numbers as numbers even in quotes or env", () => {
+      expect(load("24h")).toBe("24h");
+      expect(load("1h30m")).toBe("1h30m");
+      expect(load("-1m")).toBe("-1m");
+      expect(load("3600")).toBe(3600);
+      expect(load("-1")).toBe(-1);
+      expect(load('"-1"')).toBe(-1);
+      expect(load("0")).toBe(0);
+      expect(load("24h", { QKB_OLLAMA_KEEP_ALIVE: "-1" })).toBe(-1);
+      expect(load("24h", { QKB_OLLAMA_KEEP_ALIVE: "10m" })).toBe("10m");
+    });
+
+    it("rejects what Ollama would refuse on every request", () => {
+      for (const bad of ["1d", "forever", "true", ".inf", "[5]"]) {
+        expect(() => load(bad)).toThrow(/embedding\.ollama_keep_alive must be a duration/);
+      }
+      expect(() => load("24h", { QKB_OLLAMA_KEEP_ALIVE: "1 day" })).toThrow(
+        /QKB_OLLAMA_KEEP_ALIVE must be a duration/,
+      );
+    });
+  });
+
   describe("QKB_CONFIG env variable", () => {
     it("uses QKB_CONFIG to specify config path", () => {
       const configPath = file("custom.yaml", "vault:\n  name: CustomFromEnv\n");
@@ -482,6 +518,15 @@ search:
       expect(on.rerankProvider).toBe("fake");
       expect(on.expansionEnabled).toBe(true);
       expect(on.expansionMaxVariants).toBe(2);
+    });
+
+    it("watch.events is on unless the file or QKB_WATCH_EVENTS turns it off", () => {
+      const none = join(testDir, "nonexistent.yaml");
+      expect(loadConfig(none, {}).watchEvents).toBe(true);
+      expect(loadConfig(none, { QKB_WATCH_EVENTS: "false" }).watchEvents).toBe(false);
+      const configPath = file("events.yaml", "watch:\n  events: false\n");
+      expect(loadConfig(configPath, {}).watchEvents).toBe(false);
+      expect(loadConfig(configPath, { QKB_WATCH_EVENTS: "1" }).watchEvents).toBe(true);
     });
   });
 

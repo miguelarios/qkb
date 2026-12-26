@@ -118,14 +118,27 @@ const _NOT_GIVEN: unique symbol = Symbol("NOT_GIVEN");
 export class Storage {
   private readonly conn: Database.Database;
   private readonly vaultName: string;
+  private readonly statements = new Map<string, Database.Statement>();
 
   constructor(conn: Database.Database, vaultName = "Notes") {
     this.conn = conn;
     this.vaultName = vaultName;
   }
 
+  /** `conn.prepare`, keeping the statement for reuse. For the fixed SQL that
+   * runs once or more per written note; preparing it each time costs more
+   * than running it. */
+  private prepare(sql: string): Database.Statement {
+    let stmt = this.statements.get(sql);
+    if (stmt === undefined) {
+      stmt = this.conn.prepare(sql);
+      this.statements.set(sql, stmt);
+    }
+    return stmt;
+  }
+
   getContentHash(docId: string): string | null {
-    const row = this.conn.prepare("SELECT content_hash FROM documents WHERE id = ?").get(docId) as
+    const row = this.prepare("SELECT content_hash FROM documents WHERE id = ?").get(docId) as
       | { content_hash: string }
       | undefined;
     return row ? row.content_hash : null;
@@ -167,18 +180,20 @@ export class Storage {
    * backfilled only where re-chunking reproduces the stored text exactly, so
    * nothing is re-embedded. Writes nothing when everything is already right. */
   syncLocations(note: ParsedNote, missingLines: boolean, rechunk: () => Chunk[]): void {
-    this.conn
-      .prepare("UPDATE documents SET body_line = ? WHERE id = ? AND body_line IS NOT ?")
-      .run(note.bodyLine ?? null, note.id, note.bodyLine ?? null);
+    this.prepare("UPDATE documents SET body_line = ? WHERE id = ? AND body_line IS NOT ?").run(
+      note.bodyLine ?? null,
+      note.id,
+      note.bodyLine ?? null,
+    );
     if (!missingLines) return;
     const stored = new Map(
       (
-        this.conn
-          .prepare("SELECT chunk_index, chunk_text FROM chunks WHERE document_id = ?")
-          .all(note.id) as { chunk_index: number; chunk_text: string }[]
+        this.prepare("SELECT chunk_index, chunk_text FROM chunks WHERE document_id = ?").all(
+          note.id,
+        ) as { chunk_index: number; chunk_text: string }[]
       ).map((r) => [r.chunk_index, r.chunk_text]),
     );
-    const update = this.conn.prepare(
+    const update = this.prepare(
       "UPDATE chunks SET start_line = ?, end_line = ? WHERE document_id = ? AND chunk_index = ?",
     );
     this.conn.transaction(() => {
@@ -206,14 +221,13 @@ export class Storage {
     return result;
   }
 
-  private writeDocRow(note: ParsedNote, chash: string): void {
-    this.conn
-      .prepare(
-        `INSERT INTO documents
+  private writeDocRow(note: ParsedNote, chash: string, ftsRowid: bigint): void {
+    this.prepare(
+      `INSERT INTO documents
            (id, type, effective_date, created_at,
             file_path, content_hash, title, vault_name, fields_text, stem_key, path_key,
-            body_line)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            body_line, fts_rowid)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(id) DO UPDATE SET
              type=excluded.type,
              effective_date=excluded.effective_date, created_at=excluded.created_at,
@@ -221,71 +235,104 @@ export class Storage {
              title=excluded.title, vault_name=excluded.vault_name,
              fields_text=excluded.fields_text,
              stem_key=excluded.stem_key, path_key=excluded.path_key,
-             body_line=excluded.body_line,
+             body_line=excluded.body_line, fts_rowid=excluded.fts_rowid,
              indexed_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')`,
-      )
-      .run(
-        note.id,
-        note.type,
-        note.effectiveDate,
-        note.createdAt,
-        note.filePath,
-        chash,
-        note.title,
-        this.vaultName,
-        renderFields(note.fields ?? {}),
-        linkKeys(note.filePath).stem,
-        linkKeys(note.filePath).path,
-        note.bodyLine ?? null,
-      );
+    ).run(
+      note.id,
+      note.type,
+      note.effectiveDate,
+      note.createdAt,
+      note.filePath,
+      chash,
+      note.title,
+      this.vaultName,
+      renderFields(note.fields ?? {}),
+      linkKeys(note.filePath).stem,
+      linkKeys(note.filePath).path,
+      note.bodyLine ?? null,
+      ftsRowid,
+    );
   }
 
-  private writeFtsRow(note: ParsedNote): void {
+  /** Delete a document's FTS row. `doc_id` is UNINDEXED, so finding the row
+   * by it reads the whole table; `documents.fts_rowid` says where it is.
+   *
+   * That column is only a hint: it is NULL on an index from before it
+   * existed, and an older qkb rewrites FTS rows without updating it, after
+   * which the rowid can belong to another note. Hence the `doc_id` check,
+   * and on a miss the full scan plus one pass that corrects the column for
+   * every document, so the next notes don't scan again.
+   *
+   * Call before the `documents` row is written or deleted. FTS rows are only
+   * ever written and removed in the same transaction as their `documents`
+   * row, so a document without one has nothing to delete. */
+  private deleteFtsRow(docId: string): void {
+    const doc = this.prepare("SELECT fts_rowid FROM documents WHERE id = ?").get(docId) as
+      | { fts_rowid: number | null }
+      | undefined;
+    if (doc === undefined) return;
+    if (doc.fts_rowid !== null) {
+      // BigInt: a plain number binds as REAL, which virtual tables don't
+      // reliably take as a rowid.
+      const { changes } = this.prepare(
+        "DELETE FROM documents_fts WHERE rowid = ? AND doc_id = ?",
+      ).run(BigInt(doc.fts_rowid), docId);
+      if (changes > 0) return;
+    }
+    this.prepare("DELETE FROM documents_fts WHERE doc_id = ?").run(docId);
+    this.prepare(
+      "UPDATE documents SET fts_rowid = f.rowid FROM documents_fts f " +
+        "WHERE f.doc_id = documents.id AND documents.fts_rowid IS NOT f.rowid",
+    ).run();
+  }
+
+  /** Replace a document's FTS row; returns the new row's rowid for
+   * `writeDocRow`, which must run after this. */
+  private writeFtsRow(note: ParsedNote): bigint {
     const siblings = new Set(note.siblingKeys ?? []);
-    this.conn.prepare("DELETE FROM documents_fts WHERE doc_id = ?").run(note.id);
-    this.conn
-      .prepare(
-        "INSERT INTO documents_fts " +
-          "(title, aliases, headings, tags, sibling_fields, fields, body, type, doc_id) " +
-          "VALUES (?,?,?,?,?,?,?,?,?)",
-      )
-      .run(
-        note.title,
-        (note.aliases ?? []).join("\n"),
-        (note.headings ?? []).join("\n"),
-        note.tags.join(" "),
-        renderFields(pick(note.fields ?? {}, siblings)),
-        renderFields(omit(note.fields ?? {}, siblings)),
-        note.body,
-        note.type,
-        note.id,
-      );
+    this.deleteFtsRow(note.id);
+    const { lastInsertRowid } = this.prepare(
+      "INSERT INTO documents_fts " +
+        "(title, aliases, headings, tags, sibling_fields, fields, body, type, doc_id) " +
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+    ).run(
+      note.title,
+      (note.aliases ?? []).join("\n"),
+      (note.headings ?? []).join("\n"),
+      note.tags.join(" "),
+      renderFields(pick(note.fields ?? {}, siblings)),
+      renderFields(omit(note.fields ?? {}, siblings)),
+      note.body,
+      note.type,
+      note.id,
+    );
+    return BigInt(lastInsertRowid);
   }
 
   private writeTagsAndMetadata(note: ParsedNote, mhash: string): void {
-    this.conn.prepare("DELETE FROM tags WHERE document_id = ?").run(note.id);
-    const insertTag = this.conn.prepare("INSERT INTO tags (document_id, tag) VALUES (?,?)");
+    this.prepare("DELETE FROM tags WHERE document_id = ?").run(note.id);
+    const insertTag = this.prepare("INSERT INTO tags (document_id, tag) VALUES (?,?)");
     for (const t of new Set(note.tags)) {
       insertTag.run(note.id, t);
     }
-    this.conn.prepare("DELETE FROM aliases WHERE document_id = ?").run(note.id);
-    const insertAlias = this.conn.prepare("INSERT INTO aliases (document_id, alias) VALUES (?,?)");
+    this.prepare("DELETE FROM aliases WHERE document_id = ?").run(note.id);
+    const insertAlias = this.prepare("INSERT INTO aliases (document_id, alias) VALUES (?,?)");
     for (const a of new Set(note.aliases ?? [])) {
       insertAlias.run(note.id, a);
     }
-    this.conn.prepare("DELETE FROM links WHERE document_id = ?").run(note.id);
-    const insertLink = this.conn.prepare(
+    this.prepare("DELETE FROM links WHERE document_id = ?").run(note.id);
+    const insertLink = this.prepare(
       "INSERT INTO links (document_id, target, position) VALUES (?,?,?)",
     );
     [...new Set((note.links ?? []).map((t) => t.toLowerCase()))].forEach((l, i) => {
       insertLink.run(note.id, l, i);
     });
-    this.conn.prepare("DELETE FROM metadata WHERE document_id = ?").run(note.id);
+    this.prepare("DELETE FROM metadata WHERE document_id = ?").run(note.id);
     // Drop any user frontmatter key colliding with our reserved hash key —
     // see storage.py's `_write_tags_and_metadata` for why (PK collision would
     // abort the whole ingest run). The parser also strips it defensively;
     // this is the belt-and-suspenders half.
-    const insertMeta = this.conn.prepare(
+    const insertMeta = this.prepare(
       "INSERT INTO metadata (document_id, key, value) VALUES (?,?,?)",
     );
     for (const [k, v] of Object.entries(note.extraMetadata)) {
@@ -300,8 +347,18 @@ export class Storage {
    * transaction. When `embeddings` is omitted/null the chunks are stored
    * WITHOUT vectors — the structural-only `qkb ingest` pass, so keyword/BM25
    * search works immediately and `qkb embed` fills vectors in later. When
-   * given, vectors are written inline (one per chunk). */
-  upsert(note: ParsedNote, chash: string, chunks: Chunk[], embeddings?: number[][] | null): void {
+   * given, vectors are written inline (one per chunk).
+   *
+   * With `reuseVectors` (and no `embeddings`), a chunk whose embedded text is
+   * unchanged keeps its id, and with it the vector it already has (see
+   * `storedChunks`), so an edit re-embeds only the chunks it touched. */
+  upsert(
+    note: ParsedNote,
+    chash: string,
+    chunks: Chunk[],
+    embeddings?: number[][] | null,
+    reuseVectors = false,
+  ): void {
     const vecs: (number[] | null)[] = embeddings != null ? [...embeddings] : chunks.map(() => null);
     if (vecs.length !== chunks.length) {
       throw new Error(
@@ -309,21 +366,28 @@ export class Storage {
       );
     }
     const tx = this.conn.transaction(() => {
-      this.deleteChunks(note.id);
-      this.writeDocRow(note, chash);
-      this.writeFtsRow(note);
+      const stored =
+        reuseVectors && embeddings == null ? this.storedChunks(note) : new Map<string, number[]>();
+      // The nth chunk with a given text takes over the nth stored one.
+      const uses = new Map<string, number>();
+      const ids = chunks.map(({ text }) => {
+        const n = uses.get(text) ?? 0;
+        uses.set(text, n + 1);
+        return stored.get(text)?.[n] ?? null;
+      });
+      this.deleteChunks(note.id, new Set(ids));
+      this.writeDocRow(note, chash, this.writeFtsRow(note));
       this.writeTagsAndMetadata(note, metadataHash(note, this.vaultName));
-      const insertChunk = this.conn.prepare(
-        "INSERT INTO chunks (document_id, chunk_index, chunk_text, token_count, start_line, end_line) " +
-          "VALUES (?,?,?,?,?,?)",
+      const insertChunk = this.prepare(
+        "INSERT INTO chunks (id, document_id, chunk_index, chunk_text, token_count, start_line, end_line) " +
+          "VALUES (?,?,?,?,?,?,?)",
       );
-      const insertVec = this.conn.prepare(
-        "INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?,?)",
-      );
+      const insertVec = this.prepare("INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?,?)");
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i] as Chunk;
         const vec = vecs[i] as number[] | null;
         const cur = insertChunk.run(
+          ids[i], // null: a new id
           note.id,
           chunk.index,
           chunk.text,
@@ -337,10 +401,47 @@ export class Storage {
           // number bind (better-sqlite3 binds it as REAL). See
           // src/db/schema.ts connect() docstring.
           insertVec.run(BigInt(cur.lastInsertRowid as number), new Float32Array(vec));
+        } else if (ids[i] === null) {
+          // One more copy of a text the note already had: copy its vector.
+          const twin = stored.get(chunk.text)?.[0];
+          if (twin !== undefined) {
+            this.conn
+              .prepare(
+                "INSERT INTO chunks_vec (chunk_id, embedding) " +
+                  "SELECT ?, embedding FROM chunks_vec WHERE chunk_id = ?",
+              )
+              .run(BigInt(cur.lastInsertRowid), BigInt(twin));
+          }
         }
       }
     });
-    tx();
+    // Takes the write lock up front: the transaction reads before it writes,
+    // and SQLite fails such a transaction at once, without waiting out
+    // busy_timeout, if another process committed in between.
+    tx.immediate();
+  }
+
+  /** Ids of the note's stored chunks whose vectors still fit, by chunk text,
+   * in chunk order. What is embedded is `embeddingText(fields_text,
+   * chunk_text)`, so none fit once the note's declared fields changed. None
+   * are trusted either while an inline `--full` re-embed is unfinished: the
+   * index then mixes vectors from before and after it. */
+  private storedChunks(note: ParsedNote): Map<string, number[]> {
+    const rows = this.conn
+      .prepare(
+        "SELECT c.id AS id, c.chunk_text AS text FROM chunks c " +
+          "JOIN documents d ON d.id = c.document_id " +
+          "WHERE c.document_id = ? AND d.fields_text = ? ORDER BY c.chunk_index",
+      )
+      .all(note.id, renderFields(note.fields ?? {})) as { id: number; text: string }[];
+    const byText = new Map<string, number[]>();
+    if (rows.length === 0 || this.isIngestInProgress()) return byText;
+    for (const { id, text } of rows) {
+      const ids = byText.get(text);
+      if (ids) ids.push(id);
+      else byText.set(text, [id]);
+    }
+    return byText;
   }
 
   /** (chunk_id, text to embed) for chunks that don't have a vector yet —
@@ -364,22 +465,36 @@ export class Storage {
       .all() as { id: number; documentId: string; chunkText: string; fieldsText: string }[];
   }
 
-  /** Insert embeddings for the given chunk ids in one transaction. Each call
-   * commits, so an interrupted `qkb embed` keeps the vectors it already
-   * wrote and a re-run resumes from `pendingChunks()`. */
-  writeVectors(rows: [number, number[]][]): void {
+  /** Insert vectors, given as (chunk_id, embedded text, vector), in one
+   * transaction. Each call commits, so an interrupted `qkb embed` keeps the
+   * vectors it already wrote and a re-run resumes from `pendingChunks()`.
+   *
+   * Another process may have re-ingested the note while the model was busy. A
+   * chunk that is gone, or whose text to embed is no longer the one given, is
+   * skipped and so stays pending. (Ids are AUTOINCREMENT: a deleted chunk's id
+   * never comes back for other content.) Returns the number written. */
+  writeVectors(rows: [number, string, number[]][]): number {
     if (rows.length === 0) {
-      return;
+      return 0;
     }
+    const current = this.conn.prepare(
+      "SELECT c.chunk_text AS chunkText, d.fields_text AS fieldsText " +
+        "FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id = ?",
+    );
     const insertVec = this.conn.prepare(
       "INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?,?)",
     );
     const tx = this.conn.transaction(() => {
-      for (const [cid, vec] of rows) {
+      let written = 0;
+      for (const [cid, text, vec] of rows) {
+        const now = current.get(cid) as { chunkText: string; fieldsText: string } | undefined;
+        if (now === undefined || embeddingText(now.fieldsText, now.chunkText) !== text) continue;
         insertVec.run(BigInt(cid), new Float32Array(vec));
+        written++;
       }
+      return written;
     });
-    tx();
+    return tx.immediate(); // reads before it writes, like upsert()
   }
 
   /** Refresh the documents row, FTS metadata columns, tags, and metadata for
@@ -406,9 +521,9 @@ export class Storage {
     if (stored === mhash) {
       return false;
     }
-    const oldFields = this.conn
-      .prepare("SELECT fields_text FROM documents WHERE id = ?")
-      .get(note.id) as { fields_text: string } | undefined;
+    const oldFields = this.prepare("SELECT fields_text FROM documents WHERE id = ?").get(note.id) as
+      | { fields_text: string }
+      | undefined;
     const fieldsChanged =
       oldFields !== undefined && oldFields.fields_text !== renderFields(note.fields ?? {});
     const tx = this.conn.transaction(() => {
@@ -418,25 +533,27 @@ export class Storage {
         // (`qkb embed` / watch mode) recompute just this note's chunks.
         this.dropVectors(note.id);
       }
-      this.writeDocRow(note, chash);
-      this.writeFtsRow(note);
+      this.writeDocRow(note, chash, this.writeFtsRow(note));
       this.writeTagsAndMetadata(note, mhash);
     });
-    tx();
+    // Takes the write lock up front: the transaction reads before it writes,
+    // and SQLite fails such a transaction at once, without waiting out
+    // busy_timeout, if another process committed in between.
+    tx.immediate();
     return true;
   }
 
-  private dropVectors(docId: string): void {
-    const ids = (
-      this.conn.prepare("SELECT id FROM chunks WHERE document_id = ?").all(docId) as {
-        id: number;
-      }[]
-    ).map((r) => BigInt(r.id));
-    if (ids.length > 0) {
-      this.conn
-        .prepare(`DELETE FROM chunks_vec WHERE chunk_id IN (${placeholders(ids.length)})`)
-        .run(...ids);
-    }
+  /** Delete the vectors of a note's chunks and return how many chunks it has.
+   * One statement per chunk: `chunk_id IN (?,?)` makes vec0 read the whole
+   * table, `chunk_id = ?` is a lookup. */
+  private dropVectors(docId: string, keep: Set<number | null> = new Set()): number {
+    const ids = this.prepare("SELECT id FROM chunks WHERE document_id = ?").all(docId) as {
+      id: number;
+    }[];
+    const drop = this.prepare("DELETE FROM chunks_vec WHERE chunk_id = ?");
+    // BigInt binds — see the note in upsert() above.
+    for (const { id } of ids) if (!keep.has(id)) drop.run(BigInt(id));
+    return ids.length;
   }
 
   /** Document ids indexed from vaults NOT in `vaultNames` — left behind when
@@ -460,19 +577,11 @@ export class Storage {
       .all() as { vault: string; documents: number }[];
   }
 
-  private deleteChunks(docId: string): void {
-    const ids = (
-      this.conn.prepare("SELECT id FROM chunks WHERE document_id = ?").all(docId) as {
-        id: number;
-      }[]
-    ).map((r) => r.id);
-    if (ids.length > 0) {
-      const marks = placeholders(ids.length);
-      // BigInt binds — see the note in upsert() above.
-      this.conn
-        .prepare(`DELETE FROM chunks_vec WHERE chunk_id IN (${marks})`)
-        .run(...ids.map((id) => BigInt(id)));
-      this.conn.prepare("DELETE FROM chunks WHERE document_id = ?").run(docId);
+  /** Delete a document's chunks and their vectors, except the vectors of
+   * `keepVectors`: chunk ids the caller is about to insert again. */
+  private deleteChunks(docId: string, keepVectors: Set<number | null> = new Set()): void {
+    if (this.dropVectors(docId, keepVectors) > 0) {
+      this.prepare("DELETE FROM chunks WHERE document_id = ?").run(docId);
     }
   }
 
@@ -491,8 +600,8 @@ export class Storage {
   delete(docId: string): void {
     const tx = this.conn.transaction(() => {
       this.deleteChunks(docId);
-      this.conn.prepare("DELETE FROM documents_fts WHERE doc_id = ?").run(docId);
-      this.conn.prepare("DELETE FROM documents WHERE id = ?").run(docId);
+      this.deleteFtsRow(docId);
+      this.prepare("DELETE FROM documents WHERE id = ?").run(docId);
     });
     tx();
   }
