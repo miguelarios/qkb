@@ -448,7 +448,7 @@ The MCP server runs one provider call at a time. While `--watch` works through a
 
 | Provider (`embedding.provider`) | Class | Notes |
 |---|---|---|
-| `llama` (default) | `LlamaProvider` | In-process GGUF via node-llama-cpp, Metal-accelerated on Apple Silicon. No resident service; the GGUF (default `embeddinggemma-300M-Q8_0` from `ggml-org`, the model QMD uses) is downloaded to `~/.cache/qkb/models/` on first use. Model load is deferred to the first embed call. |
+| `llama` (default) | `LlamaProvider` | In-process GGUF via node-llama-cpp, Metal-accelerated on Apple Silicon. No resident service; the GGUF (default `embeddinggemma-300M-Q8_0` from `ggml-org`, the model QMD uses) is downloaded to `~/.cache/qkb/models/` on first use. Model load is deferred to the first embed call. On CPU, all local models share one thread budget: every CPU qkb may use (pinning counts, and a container CPU limit on Node 22.12+), or one core of the machine left free while other programs are busy. The thread count does not change the vectors. |
 | `ollama` | `OllamaProvider` | Ollama HTTP API (`/api/embed`); for a shared or GPU host. |
 | `openai` | `OpenAIProvider` | Any OpenAI-compatible `/v1/embeddings` endpoint; key from `QKB_OPENAI_API_KEY` only. |
 | `fake` | `FakeProvider` | Deterministic, offline; unit tests and CI. |

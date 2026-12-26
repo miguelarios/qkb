@@ -14,6 +14,7 @@
 import { parse } from "node:path";
 import type { DownloadProgressFn } from "./models.js";
 import { ensureModel } from "./models.js";
+import { fitThreads, sharedLlama, withAllThreads } from "./runtime.js";
 import { applyTemplate, defaultFormats, validatedTemplate } from "./templates.js";
 import type { EmbeddingProvider } from "./types.js";
 
@@ -169,8 +170,7 @@ export class LlamaProvider implements EmbeddingProvider {
       undefined,
       this._onDownloadProgress,
     );
-    const { getLlama } = await import("node-llama-cpp");
-    const llama = await getLlama();
+    const llama = await sharedLlama();
     // `gpuLayers: "auto"` (node-llama-cpp's own default — offload as many
     // layers as fit in available VRAM, computed against the model's actual
     // size). Do NOT use `-1`: that's llama-cpp-python's "offload all
@@ -209,15 +209,17 @@ export class LlamaProvider implements EmbeddingProvider {
     // vector came only from the LAST <=512-token slice, with no context
     // from earlier text. `embedRaw` truncates every input below
     // `contextSize`, so it always fits in one batch.
-    const embeddingContext = await model.createEmbeddingContext({
-      contextSize,
-      batchSize: contextSize,
-    });
+    const embeddingContext = await withAllThreads(() =>
+      model.createEmbeddingContext({ contextSize, batchSize: contextSize }),
+    );
     return {
       contextSize,
       tokenize: (text) => model.tokenize(text),
       detokenize: (tokens) => model.detokenize(tokens as Parameters<typeof model.detokenize>[0]),
-      getEmbeddingFor: (input) => embeddingContext.getEmbeddingFor(input),
+      getEmbeddingFor: (input) => {
+        fitThreads();
+        return embeddingContext.getEmbeddingFor(input);
+      },
       dispose: () => embeddingContext.dispose(),
     };
   }
