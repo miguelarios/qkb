@@ -639,7 +639,7 @@ qkb exposes two interfaces, the CLI and the MCP server (over stdio or Streamable
 # Ingestion (two-phase, ADR-014)
 qkb ingest [--full] [-v]     # structural index: documents, chunks, FTS (no model)
 qkb embed [--full]           # vectors for chunks that lack them (resumable)
-qkb watch [--interval S]     # re-run ingest + embed on a timer
+qkb watch [--interval S]     # re-run ingest + embed on changes + a timer
 
 # Search (four tiers)
 qkb search "query"              [filters] [--limit N]
@@ -671,7 +671,7 @@ qkb status [--json]          # index health, counts, pending vectors, last inges
 
 ### 9.2 MCP Server
 
-Exposes search and retrieval as MCP tools for LLM agents, over two transports: stdio (the client spawns qkb as a subprocess) and Streamable HTTP (one long-lived process, one model load, any number of clients). Both serve the same tools (`src/server/mcp.ts`); `--watch` on either re-indexes on a timer while serving.
+Exposes search and retrieval as MCP tools for LLM agents, over two transports: stdio (the client spawns qkb as a subprocess) and Streamable HTTP (one long-lived process, one model load, any number of clients). Both serve the same tools (`src/server/mcp.ts`); `--watch` on either re-indexes on file changes and on a timer while serving.
 
 ```yaml
 # Bare verbs: clients namespace tools by server (mcp__qkb__search), ADR-022.
@@ -706,7 +706,7 @@ tools:
 ```bash
 qkb mcp                                 # stdio (subprocess per client)
 qkb mcp --http                          # Streamable HTTP at http://127.0.0.1:8181/mcp
-qkb mcp --http --port 9000 --watch      # custom port, re-index every watch.interval
+qkb mcp --http --port 9000 --watch      # custom port, re-index on changes + every watch.interval
 qkb mcp --http --host 0.0.0.0           # all interfaces (containers, LAN)
 ```
 
@@ -774,6 +774,7 @@ qkb/
 │   │   ├── file-state.ts       # which notes to skip because their stat is unchanged
 │   │   ├── vault-files.ts      # vault walk, reading notes ahead on a slow disk
 │   │   ├── pipeline.ts         # walk, diff, chunk, store, embed (multi-vault)
+│   │   ├── changes.ts          # filesystem events that bring the next re-index forward
 │   │   └── watch.ts            # timed re-index for long-running processes
 │   │
 │   ├── search/                 # Subsystem 2
@@ -884,6 +885,7 @@ mcp:                                  # HTTP transport only (`qkb mcp --http`)
 
 watch:
   interval: 300                       # seconds between re-index runs (`--watch`, `qkb watch`)
+  events: true                        # also re-index soon after files change; false = timer only
 
 rerank:                               # tier 4, optional (ADR-020)
   enabled: false
@@ -976,7 +978,7 @@ services:
 
 - **Obsidian Sync** (optional, ADR-026): the same image started with the command `obsidian-sync` runs `docker/obsidian-sync.mjs`, which installs Obsidian's `obsidian-headless` client from npm into its `/data` volume and runs `ob sync --continuous` for each vault set up with `ob sync-setup`. It writes `./vaults`; qkb mounts that folder read-only and indexes changes on its normal watch pass. The two services share nothing but the folder.
 
-No cron job is needed: the server re-indexes every `watch.interval` seconds (default 300). A one-off `docker exec qkb qkb ingest` also works while it serves (the database runs in WAL mode).
+No cron job is needed: the server re-indexes every `watch.interval` seconds (default 300), and sooner when the filesystem reports changes (`watch.events`; such a pass adds, updates and moves notes but leaves deletions to the timer, because a sync may write a deleted file again; the timer is the baseline because network and Docker Desktop bind mounts often report none). A one-off `docker exec qkb qkb ingest` also works while it serves (the database runs in WAL mode).
 
 ---
 
@@ -1020,7 +1022,6 @@ Extraction by file type:
 ### Phase 4: Additional Enhancements (Future)
 
 - Web search UI served from the home server
-- Event-driven filesystem watching (watch mode today re-indexes on a timer)
 - Domain-specific extensions (e.g., recipe-aware chunking for a dedicated context)
 - Fine-tuned query expansion model (following QMD's approach)
 

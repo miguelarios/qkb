@@ -199,6 +199,7 @@ mcp:
 
 watch:
   interval: 300             # seconds between re-index runs in watch mode
+  events: true              # also re-index seconds after a file changes; false = timer only
 
 rerank:                     # see "Reranking and query expansion"
   enabled: false
@@ -250,6 +251,7 @@ Only the keys below have a `QKB_*` environment-variable override — `chunking`,
 | `mcp.port` | `QKB_MCP_PORT` |
 | `mcp.allowed_origins` | `QKB_ALLOWED_ORIGINS` (comma-separated) |
 | `watch.interval` | `QKB_WATCH_INTERVAL` |
+| `watch.events` | `QKB_WATCH_EVENTS` |
 | `rerank.enabled` | `QKB_RERANK` |
 | `rerank.provider` | `QKB_RERANK_PROVIDER` |
 | `expansion.enabled` | `QKB_EXPANSION` |
@@ -288,7 +290,7 @@ clients (local agents, or other machines on your network):
 
 ```bash
 qkb mcp --http                          # http://127.0.0.1:8181/mcp
-qkb mcp --http --port 9000 --watch      # custom port, re-index on a timer
+qkb mcp --http --port 9000 --watch      # custom port, re-index on changes and a timer
 qkb mcp --http --host 0.0.0.0           # listen on all interfaces (containers, LAN)
 ```
 
@@ -316,7 +318,8 @@ get no `Mcp-Session-Id` either. A 2026-07-28 response is a JSON body; a
 `qkb mcp --watch` (stdio or HTTP) and the standalone `qkb watch` re-run the
 incremental `ingest` + `embed` every `watch.interval` seconds (default 300).
 Changes from a sync client, an editor, or an agent writing notes show up
-within one interval. A no-change pass is cheap: few of the notes whose file did
+within one interval, and new and edited notes usually within seconds (see
+below). A no-change pass is cheap: few of the notes whose file did
 not change are opened (see below). Passes never overlap, and a failed pass
 (vault unmounted, embedding host down) is logged without stopping the server.
 Requests are answered while a pass runs (during a first index, from the notes
@@ -338,6 +341,19 @@ each pass reads about one note in twelve. A `qkb ingest` that runs less often th
 or from cron, therefore reads every note. So does every pass on a mount that
 keeps no change times of its own, such as FAT, sshfs or rclone, and
 `qkb ingest --full` always.
+
+Where the filesystem reports changes, a pass starts 3 seconds after the last
+write, or a minute after the first if writes never pause. To keep the load
+low, such a pass starts no sooner than 15 seconds after the previous one, or
+20 times as long as that one took; after a failed pass it waits one interval,
+but at most 5 minutes. It adds, updates and moves notes, while deleted ones
+disappear with the timer's next pass, so that a sync which removes a file and
+writes it again later does not have the note embedded again. The timer
+runs regardless, however busy the vault, and is the only trigger where changes are not reported (many
+network mounts, Docker Desktop bind mounts) or when the system's file-watch
+limit is reached (logged once). During a long edit a note is re-embedded
+several times per interval instead of once, which can matter with a paid
+embedding provider: `watch.events: false` leaves everything to the timer.
 
 As a safety net, ingest refuses to run when a vault that has indexed notes
 suddenly contains none. That usually means an unmounted volume, not a real
@@ -483,7 +499,7 @@ qkb ingest && qkb embed
 ## Running as a service (Docker)
 
 The image `ghcr.io/miguelarios/qkb` serves HTTP MCP on port 8181 and
-re-indexes on a timer (`qkb mcp --http --watch`), for `linux/amd64` and
+re-indexes on changes and on a timer (`qkb mcp --http --watch`), for `linux/amd64` and
 `linux/arm64` (Apple Silicon runs the arm64 image).
 
 ```bash
@@ -556,8 +572,9 @@ The compose file has an `obsidian-sync` service (profile `sync`) that keeps
 `./vaults` in sync with [Obsidian Sync](https://obsidian.md/sync) through
 Obsidian's headless client, [`obsidian-headless`](https://obsidian.md/help/sync/headless)
 (open beta; needs an Obsidian Sync subscription). qkb mounts the same folder
-read-only and indexes whatever arrives on its next re-index pass
-(`watch.interval`, default 300 seconds), the same as for any other change.
+read-only and indexes whatever arrives on its next re-index pass (see
+[Keeping the index fresh](#keeping-the-index-fresh)), the same as for any
+other change.
 
 ```bash
 mkdir -p vaults/Notes                 # the folder name is the vault name in qkb

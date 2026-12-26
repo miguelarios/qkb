@@ -49,7 +49,7 @@
  * contract above).
  */
 
-import { basename, relative, sep } from "node:path";
+import { basename, join, relative, sep } from "node:path";
 import { setImmediate as setImmediateAsync } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import { type Config, configuredVaults, type Vault } from "../config.js";
@@ -85,6 +85,12 @@ export interface IngestOptions {
    * file; when aborted, the loop stops before the next file and the deletion
    * sweep / embedding-config commit are skipped. */
   signal?: AbortSignal;
+  /** Internal, for the watch loop's event-driven passes: false leaves notes
+   * whose files are gone in the index, for a later full pass to remove. Such
+   * a pass often runs while a sync is still replacing files, and a note that
+   * comes back would have to be embedded again. Only a note whose path now
+   * holds another indexed note is removed, or both would be found there. */
+  sweep?: boolean;
   /** `qkb ingest --import-from` (#60): other qkb databases to copy vectors
    * from instead of embedding. Inline-embed path: each chunk found there is
    * not sent to the provider. Both paths: after the walk, every chunk still
@@ -156,6 +162,7 @@ export async function ingestVault(
   options: IngestOptions = {},
 ): Promise<IngestStats> {
   const { provider = null, full = false, onProgress, onSkip, signal, importFrom = null } = options;
+  const { sweep = true } = options;
   const storage = new Storage(conn, cfg.vaultName);
   const pace = makePacer(signal);
   let rebuilt = false;
@@ -308,7 +315,7 @@ export async function ingestVault(
   // wipe that vault's index; a genuinely emptied vault can be cleared by
   // removing it from the config (its docs are then swept as orphans).
   for (const r of runs) {
-    if (r.files.length === 0 && r.previouslyIndexed.size > 0) {
+    if (sweep && r.files.length === 0 && r.previouslyIndexed.size > 0) {
       throw new Error(
         `vault "${r.vault.name}" (${r.vault.path}) has no notes but ${r.previouslyIndexed.size} ` +
           "are indexed from it — is it mounted? Refusing to de-index.",
@@ -508,7 +515,16 @@ export async function ingestVault(
   // permanently de-indexing a present-but-renamed note (silent search data
   // loss). The deferred deletion self-heals as soon as a run has zero parse
   // failures.
-  for (const gone of previouslyIndexed) {
+  let candidates = previouslyIndexed;
+  if (!sweep) {
+    const taken = new Set(seen.values());
+    candidates = new Set(
+      runs.flatMap((r) =>
+        [...r.indexedPaths].flatMap(([p, id]) => (taken.has(join(r.vault.path, p)) ? [id] : [])),
+      ),
+    );
+  }
+  for (const gone of candidates) {
     if (seen.has(gone)) continue;
     // One deletion takes ~20 ms at 10,000 notes, so a sweep of many must
     // yield too. Stopping here is safe: every file was already walked, and
