@@ -3,7 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_FRONTMATTER } from "../src/config.js";
-import { parseDateLenient, parseNote } from "../src/ingest/parser.js";
+import {
+  extractHeadings,
+  extractWikilinks,
+  parseDateLenient,
+  parseNote,
+} from "../src/ingest/parser.js";
 
 // Ports legacy/python/tests/test_parser.py — the parser's opt-in/reject
 // decisions and error classification feed the ingestion pipeline's deletion
@@ -417,5 +422,47 @@ describe("ingest/parser", () => {
     );
     expect(n?.body).toContain("More body text after the fence.");
     expect(n?.extraMetadata).not.toHaveProperty("fenced_example_key");
+  });
+
+  describe("long lines", () => {
+    // Milliseconds each. The old patterns took cubic (headings) and quadratic
+    // (links) time: well past the test timeout, which is the only time limit.
+    const N = 100_000;
+
+    it("reads a heading with a long run of spaces inside it", () => {
+      const inner = `a${" ".repeat(5_000)}b`;
+      expect(extractHeadings(`## ${inner}\n# next ##`)).toEqual([inner, "next"]);
+    });
+
+    it("reads headings made of long runs of `#` and spaces", () => {
+      expect(extractHeadings(`# a${" #".repeat(N)}`)).toEqual([`a${" #".repeat(N - 1)}`]);
+      expect(extractHeadings(`# a${" ".repeat(N)}${"#".repeat(N)}`)).toEqual(["a"]);
+    });
+
+    it("skips long runs of unclosed `[[`, with or without `]` after them", () => {
+      const open = "[[a ".repeat(N);
+      expect(extractWikilinks(`${open}\n[[Note]]`)).toEqual(["Note"]);
+      expect(extractWikilinks(`${open}] [[Note]]`)).toEqual(["Note"]);
+      expect(extractWikilinks(`${"[[a ] ".repeat(N)}[[Note]]`)).toEqual(["Note"]);
+    });
+  });
+
+  it("keeps the edge cases of heading and link syntax", () => {
+    const heading = (line: string) => extractHeadings(line)[0];
+    expect(heading("# Title ##")).toBe("Title");
+    expect(heading("# C#")).toBe("C");
+    expect(heading("# a # b # #")).toBe("a # b #");
+    expect(heading("# ###")).toBe("#");
+    expect(heading("#  ")).toBe(" ");
+    expect(heading("# ")).toBeUndefined();
+    expect(heading("#tag")).toBeUndefined();
+    expect(heading("####### seven")).toBeUndefined();
+    expect(heading("# a\u2028b")).toBeUndefined();
+    expect(extractWikilinks("[[]] [[a]b]] [[[c]]] ![[d|x]] [[[[e]]]] [[f] [[g]]")).toEqual([
+      "[c",
+      "d",
+      "[[e",
+      "g",
+    ]);
   });
 });
