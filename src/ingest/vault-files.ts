@@ -7,10 +7,11 @@
  * the rest of the pass, once reads prove slow.
  */
 
-import { readFileSync } from "node:fs";
-import { open, readdir } from "node:fs/promises";
+import { type BigIntStats, readFileSync, statSync } from "node:fs";
+import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { readLimit } from "../threadpool.js";
+import { fileSignature } from "./file-state.js";
 
 /** A synchronous read slower than this, on average, is worth reading ahead. */
 const FAST_READ_MS = 0.05;
@@ -24,15 +25,19 @@ export interface NoteFile {
   raw: string;
   /** Unset when it was not fetched along with the text. */
   mtime?: Date;
+  /** The file's signature, taken before its text was read. */
+  signature?: string;
 }
 
 /** The outcome of reading one note; the error is thrown where the note is
  * processed, not where it was read ahead. */
-export type NoteRead = { file: NoteFile } | { error: unknown };
+export type NoteRead = { file: NoteFile } | { error: unknown } | typeof UNCHANGED;
+/** The file still has the signature the caller knows, so it was not opened. */
+export const UNCHANGED = { unchanged: true } as const;
 
 /** `promise`, or null as soon as `signal` aborts: a hung file server must not
  * hold up a stop. */
-function unlessAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+export function unlessAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
   if (!signal) return promise;
   return new Promise((resolve, reject) => {
     const onAbort = (): void => resolve(null);
@@ -92,11 +97,29 @@ export async function vaultFiles(vault: string, signal?: AbortSignal): Promise<s
   }
 }
 
-async function readNote(path: string, maxBytes = Number.POSITIVE_INFINITY) {
+/** `Stats.mtime` as Node gives it: rounded to the millisecond, where that of a
+ * `BigIntStats` is cut off, which would change an undated note's timestamp. */
+function mtimeOf({ mtimeNs }: BigIntStats): Date {
+  const second = 1_000_000_000n;
+  return new Date(Math.round(Number(mtimeNs / second) * 1000 + Number(mtimeNs % second) / 1e6));
+}
+
+async function readNote(
+  path: string,
+  known?: string,
+  maxBytes = Number.POSITIVE_INFINITY,
+): Promise<NoteFile | typeof UNCHANGED | null> {
+  if (known !== undefined) {
+    // If this fails, so does opening it, which is what gets reported.
+    const stats = await stat(path, { bigint: true }).catch(() => null);
+    if (stats !== null && fileSignature(stats) === known) return UNCHANGED;
+  }
   const handle = await open(path, "r");
   try {
-    const { size, mtime } = await handle.stat();
-    return size > maxBytes ? null : { raw: await handle.readFile("utf-8"), mtime };
+    const stats = await handle.stat({ bigint: true });
+    if (stats.size > maxBytes) return null;
+    const raw = await handle.readFile("utf-8");
+    return { raw, mtime: mtimeOf(stats), signature: fileSignature(stats) };
   } finally {
     await handle.close();
   }
@@ -104,8 +127,13 @@ async function readNote(path: string, maxBytes = Number.POSITIVE_INFINITY) {
 
 /** Returns a function that gives the outcome for the next of `paths`, in
  * order, or null when aborted. At most `readLimit()` files are in flight or
- * waiting for their turn, and none is started except by a call. */
-export function noteReader(paths: string[], signal?: AbortSignal): () => Promise<NoteRead | null> {
+ * waiting for their turn, and none is started except by a call. A file that has
+ * the signature given for it in `known` is reported as `UNCHANGED`, unopened. */
+export function noteReader(
+  paths: string[],
+  signal?: AbortSignal,
+  known: (string | undefined)[] = [],
+): () => Promise<NoteRead | null> {
   const limit = readLimit();
   // null: larger than MAX_AHEAD_BYTES, still to be read.
   const ahead: Promise<NoteRead | null>[] = [];
@@ -113,9 +141,9 @@ export function noteReader(paths: string[], signal?: AbortSignal): () => Promise
   let started = 0;
   let slowMs = 0;
 
-  const outcome = (read: Promise<NoteFile | null>): Promise<NoteRead | null> =>
+  const outcome = (read: ReturnType<typeof readNote>): Promise<NoteRead | null> =>
     read.then(
-      (file) => file && { file },
+      (file) => (file === null || file === UNCHANGED ? file : { file: file as NoteFile }),
       (error: unknown) => ({ error }),
     );
 
@@ -126,7 +154,9 @@ export function noteReader(paths: string[], signal?: AbortSignal): () => Promise
       started = taken;
       const start = performance.now();
       try {
-        return { file: { raw: readFileSync(path, "utf-8") } };
+        const signature = fileSignature(statSync(path, { bigint: true }));
+        if (signature === known[taken - 1]) return UNCHANGED;
+        return { file: { raw: readFileSync(path, "utf-8"), signature } };
       } catch (error) {
         return { error };
       } finally {
@@ -134,7 +164,9 @@ export function noteReader(paths: string[], signal?: AbortSignal): () => Promise
       }
     }
     while (started < paths.length && started < taken - 1 + limit) {
-      ahead.push(outcome(readNote(paths[started++] as string, MAX_AHEAD_BYTES)));
+      const read = readNote(paths[started] as string, known[started], MAX_AHEAD_BYTES);
+      started++;
+      ahead.push(outcome(read));
     }
     const read = await unlessAborted(ahead.shift() as Promise<NoteRead | null>, signal);
     if (read !== null || signal?.aborted) return read;

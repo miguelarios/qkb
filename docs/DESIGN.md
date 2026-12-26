@@ -321,6 +321,26 @@ CREATE TABLE embedding_config (
 -- Checked at ingestion time — if model changes, forces full re-embed
 ```
 
+### `file_sync_state`
+
+What the last read of each note gave, so that a later pass can skip the file from its stat alone (§7.1).
+
+```sql
+CREATE TABLE file_sync_state (
+    vault_name    TEXT NOT NULL,
+    file_path     TEXT NOT NULL,
+    signature     TEXT NOT NULL,           -- device, inode, size, mtime and ctime (ns)
+    settings      TEXT NOT NULL,           -- hash of the qkb version and config it was parsed with
+    document_id   TEXT,                    -- NULL: the note has no id
+    content_hash  TEXT,
+    metadata_hash TEXT,
+    body_line     INTEGER,
+    seen_at       INTEGER NOT NULL,        -- ms; first time this signature was seen
+    read_at       INTEGER NOT NULL,        -- ms; last time the note was read
+    PRIMARY KEY (vault_name, file_path)
+) WITHOUT ROWID;
+```
+
 ### Indexes
 
 ```sql
@@ -368,6 +388,8 @@ for md_file in walk_vault(vault_path):
     store_tags(fm["id"], fm.get("tags", []))         # junction table
     store_extra_metadata(fm["id"], fm)               # non-core frontmatter → metadata KV
 ```
+
+Before any of that, a file whose stat is unchanged is skipped without being opened (`src/ingest/file-state.ts`, table `file_sync_state`). Each read stores the file's device, inode, size, mtime and ctime with the parse result (id, content hash, metadata hash, body line). A row is used only while the index still holds exactly that result, the qkb version and parse settings are the same, the note was read again at least 3 seconds after that stat first appeared, the note has not had its hourly turn since that read, and the device is known to keep ctimes. In every other case the note is read. The turn comes at a minute derived from the note's path, so at the default interval each watch pass reads about a twelfth of the notes again, and an edit that no stat shows is indexed in the first pass after at most an hour. Runs more than an hour apart (`qkb ingest` by hand) read every note. The table is a cache: older qkb versions ignore it, and what they change in the index no longer matches it.
 
 Every mutation for one document happens in a single transaction — a crash mid-ingest never leaves a document half-indexed.
 
@@ -749,6 +771,7 @@ qkb/
 │   ├── ingest/                 # Subsystem 1
 │   │   ├── parser.ts           # frontmatter -> ParsedNote (lenient dates, aliases, fields)
 │   │   ├── chunker.ts          # break-point-scored chunking
+│   │   ├── file-state.ts       # which notes to skip because their stat is unchanged
 │   │   ├── vault-files.ts      # vault walk, reading notes ahead on a slow disk
 │   │   ├── pipeline.ts         # walk, diff, chunk, store, embed (multi-vault)
 │   │   ├── changes.ts          # filesystem events that bring the next re-index forward

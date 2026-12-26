@@ -319,11 +319,11 @@ get no `Mcp-Session-Id` either. A 2026-07-28 response is a JSON body; a
 incremental `ingest` + `embed` every `watch.interval` seconds (default 300).
 Changes from a sync client, an editor, or an agent writing notes show up
 within one interval, and new and edited notes usually within seconds (see
-below). A no-change pass
-is cheap (content hashes), passes never overlap, and a failed pass (vault
-unmounted, embedding host down) is logged without stopping the server. Requests are answered while a pass runs (during a
-first index, from the notes indexed so far), and
-stopping the server ends a pass early; the next one picks up the rest. The
+below). A no-change pass is cheap: few of the notes whose file did
+not change are opened (see below). Passes never overlap, and a failed pass
+(vault unmounted, embedding host down) is logged without stopping the server.
+Requests are answered while a pass runs (during a first index, from the notes
+indexed so far), and stopping the server ends a pass early; the next one picks up the rest. The
 database runs in WAL mode, so a separate
 `qkb ingest` can also run while a server is serving.
 
@@ -331,6 +331,16 @@ On a slow disk such as a network folder, up to 16 notes are read at once. That
 needs a larger Node thread pool than the default 4: qkb asks for 20 threads on
 Node 22.18+ and 24.5+. On older releases, set `UV_THREADPOOL_SIZE=20` in the
 environment yourself, or only 3 are read at once. A value you set is kept.
+
+`ingest` skips a note without opening it while its file's size, modification
+time, change time (ctime) and inode are what they were when it was last read. A
+new or edited note is read once more in the next pass before it is skipped, and
+every note gets a turn once an hour to be read again by the next pass, whatever
+its file says. In watch mode the turns are spread out: with the default interval,
+each pass reads about one note in twelve. A `qkb ingest` that runs less often than once an hour, by hand
+or from cron, therefore reads every note. So does every pass on a mount that
+keeps no change times of its own, such as FAT, sshfs or rclone, and
+`qkb ingest --full` always.
 
 Where the filesystem reports changes, a pass starts 3 seconds after the last
 write, or a minute after the first if writes never pause. To keep the load

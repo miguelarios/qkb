@@ -3,8 +3,8 @@
  *
  * A timer, not filesystem events, is the baseline on purpose: sync clients
  * write through temp-file renames, and bind/network mounts often don't
- * deliver inotify events at all. The content-hash fast path makes a
- * no-change pass cheap, so polling every few minutes costs little.
+ * deliver inotify events at all. Skipping notes whose stat did not
+ * change makes such a pass cheap, so polling every few minutes costs little.
  *
  * Filesystem events (src/ingest/changes.ts, `watch.events`) are only added on
  * top: they bring the next pass forward, and where none arrive the timer
