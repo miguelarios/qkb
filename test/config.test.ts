@@ -483,6 +483,15 @@ search:
       expect(on.expansionEnabled).toBe(true);
       expect(on.expansionMaxVariants).toBe(2);
     });
+
+    it("watch.events is on unless the file or QKB_WATCH_EVENTS turns it off", () => {
+      const none = join(testDir, "nonexistent.yaml");
+      expect(loadConfig(none, {}).watchEvents).toBe(true);
+      expect(loadConfig(none, { QKB_WATCH_EVENTS: "false" }).watchEvents).toBe(false);
+      const configPath = file("events.yaml", "watch:\n  events: false\n");
+      expect(loadConfig(configPath, {}).watchEvents).toBe(false);
+      expect(loadConfig(configPath, { QKB_WATCH_EVENTS: "1" }).watchEvents).toBe(true);
+    });
   });
 
   describe("legacy TOML config (deprecated)", () => {
