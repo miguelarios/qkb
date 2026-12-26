@@ -730,6 +730,7 @@ qkb/
 │   ├── cli.ts                  # entry point: assembles the commander program
 │   ├── config.ts               # layered config: defaults, YAML file, env, flags
 │   ├── types.ts                # shared types: ParsedNote, results, etc.
+│   ├── threadpool.ts           # libuv pool size, reads in flight
 │   │
 │   ├── cli/                    # one module per command group
 │   │   ├── ingest.ts           # `ingest` (structural) + `embed` (vectors)
@@ -748,6 +749,7 @@ qkb/
 │   ├── ingest/                 # Subsystem 1
 │   │   ├── parser.ts           # frontmatter -> ParsedNote (lenient dates, aliases, fields)
 │   │   ├── chunker.ts          # break-point-scored chunking
+│   │   ├── vault-files.ts      # vault walk, reading notes ahead on a slow disk
 │   │   ├── pipeline.ts         # walk, diff, chunk, store, embed (multi-vault)
 │   │   └── watch.ts            # timed re-index for long-running processes
 │   │
