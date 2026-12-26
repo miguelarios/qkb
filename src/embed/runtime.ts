@@ -23,12 +23,13 @@ let minRerankThreads: number | undefined;
  *
  * Never dispose the instance: other models may be using it. Disposing a
  * model or context frees its memory. The memo is cleared on failure so a
- * failed load can be retried.
+ * failed load can be retried. `build: "never"` makes a missing llama.cpp binary
+ * an error instead of a download and compile; it has no effect once loaded.
  */
-export function sharedLlama(): Promise<Llama> {
+export function sharedLlama(build?: "never"): Promise<Llama> {
   shared ??= (async () => {
     const { getLlama } = await import("node-llama-cpp");
-    const llama = await getLlama();
+    const llama = await getLlama(build && { build });
     if (llama.gpu === false) {
       // Empty where a sandbox hides the CPU list.
       const total = cpus().length || availableParallelism();

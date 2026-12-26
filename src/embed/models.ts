@@ -124,13 +124,15 @@ let lastLoad: Promise<unknown> = Promise.resolve();
  * against the GPU memory free at that moment, so a second model loading before
  * the first has its context would count the same memory twice. If `setup`
  * fails the model is freed again. A model that is already loaded never waits
- * here, and neither do downloads. `setup` must not load another model. */
+ * here, and neither do downloads. `setup` must not load another model.
+ * `build` is passed to `sharedLlama`. */
 export function loadGguf<T>(
   modelPath: string,
   setup: (model: LlamaModel, llama: Llama) => Promise<T>,
+  build?: "never",
 ): Promise<T> {
   const load = lastLoad.then(async () => {
-    const llama = await sharedLlama();
+    const llama = await sharedLlama(build);
     // `gpuLayers: "auto"` (node-llama-cpp's own default — offload as many
     // layers as fit in available VRAM, computed against the model's actual
     // size). Do NOT use `-1`: that's llama-cpp-python's "offload all

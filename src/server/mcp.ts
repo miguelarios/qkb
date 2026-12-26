@@ -156,6 +156,8 @@ export function serializeProvider(provider: EmbeddingProvider): EmbeddingProvide
     get dimension() {
       return provider.dimension;
     },
+    // Not behind the lock: it only loads, and the provider shares that load.
+    warmUp: async () => provider.warmUp?.(),
     get modelName() {
       return provider.modelName;
     },
@@ -543,6 +545,24 @@ export async function runServer(opts: ServeOptions = {}): Promise<void> {
   });
 }
 
+/** Loading the model holds the event loop for about a quarter second at a
+ * time, so the clients that connect as the server comes up go first. */
+export const WARM_UP_DELAY_MS = 1000;
+
+/** Load the embedding model in the background so the first search doesn't
+ * wait for it. HTTP only: that is one long-lived process for all clients,
+ * while a stdio server is spawned per client session, may never be searched,
+ * and would hold the model's memory for as long as the session is open.
+ * Skipped if the index was never embedded. */
+export async function warmUpModel(ctx: QkbContext): Promise<void> {
+  try {
+    if (new Storage(ctx.conn).storedEmbeddingConfig() === null) return;
+    await ctx.provider.warmUp?.();
+  } catch {
+    // Nobody is waiting yet: the first search meets the same error and reports it.
+  }
+}
+
 export interface HttpServeOptions extends ServeOptions {
   host?: string;
   port?: number;
@@ -560,6 +580,7 @@ export async function runHttpServer(opts: HttpServeOptions = {}): Promise<void> 
   });
   const watcher = opts.watch ? startServerWatch(ctx, opts.interval ?? ctx.cfg.watchInterval) : null;
   console.error(`qkb: MCP server listening on ${http.url}/mcp`);
+  const warmUp = setTimeout(() => void warmUpModel(ctx), WARM_UP_DELAY_MS);
 
   await new Promise<void>((resolve) => {
     const shutdown = (): void => {
@@ -570,6 +591,7 @@ export async function runHttpServer(opts: HttpServeOptions = {}): Promise<void> 
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
   });
+  clearTimeout(warmUp);
   await http.close();
   await watcher?.stop();
   await ctx.closeWhenIdle(); // lets in-flight tool calls finish
