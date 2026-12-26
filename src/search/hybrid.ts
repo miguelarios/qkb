@@ -115,12 +115,14 @@ export async function search(
     // large --limit (Python review finding 6).
     const bmN = Math.max(limit, cfg.ftsCandidates);
     const vecN = Math.max(limit, cfg.vecCandidates);
-    const bm = searchBm25(conn, query, filters, bmN, cfg.ftsWeights);
     // searchVector owns pool sizing internally (it clamps and grows `k` from
     // `candidates` as needed to fill `limit` distinct documents), so pass the
     // intended values distinctly instead of duplicating the max(limit, ...)
     // policy at this call site.
     const vec = await searchVector(conn, query, filters, vecN, cfg.vecCandidates, provider);
+    // After the vector leg, which waits for the embedder: concurrent searches then
+    // hold no rows while they queue, and each finishes its queries in one go.
+    const bm = searchBm25(conn, query, filters, bmN, cfg.ftsWeights);
     const lists: Array<Array<[string, number]>> = [
       bm.map(([d, s]) => [d, s] as [string, number]),
       vec.map(([d, s]) => [d, s] as [string, number]),

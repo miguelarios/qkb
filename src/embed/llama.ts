@@ -11,9 +11,12 @@
  * first `embed`/`embedQuery` call, not done at construction, so
  * `getProvider()` and `modelName` never touch the filesystem or network.
  */
-import { parse } from "node:path";
+import { statSync } from "node:fs";
+import { join, parse } from "node:path";
+import type { LlamaModel } from "node-llama-cpp";
 import type { DownloadProgressFn } from "./models.js";
-import { ensureModel } from "./models.js";
+import { ensureModel, loadGguf } from "./models.js";
+import { evaluate, withAllThreads } from "./runtime.js";
 import { applyTemplate, defaultFormats, validatedTemplate } from "./templates.js";
 import type { EmbeddingProvider } from "./types.js";
 
@@ -85,6 +88,8 @@ export interface LlamaProviderOptions {
 }
 
 export class LlamaProvider implements EmbeddingProvider {
+  /** `embedRaw` runs one inference per text. */
+  readonly batchSize = 1;
   private readonly _ggufRepo: string;
   private readonly _ggufFile: string;
   private readonly _cacheDir: string;
@@ -97,6 +102,7 @@ export class LlamaProvider implements EmbeddingProvider {
   private _context: LlamaEmbeddingContextLike | undefined;
   private _contextPromise: Promise<LlamaEmbeddingContextLike> | undefined;
   private _loadedModel: DisposableModel | undefined;
+  private _warmUp: Promise<void> | undefined;
 
   constructor(
     ggufRepo: string,
@@ -140,9 +146,10 @@ export class LlamaProvider implements EmbeddingProvider {
    * parallel `ensureModel()` downloads would race on the same `.gguf.part`
    * file. The memo is cleared on failure so a failed load can be retried.
    */
-  private getContext(): Promise<LlamaEmbeddingContextLike> {
+  private async getContext(): Promise<LlamaEmbeddingContextLike> {
+    if (this._warmUp) await this._warmUp;
     if (this._context) {
-      return Promise.resolve(this._context);
+      return this._context;
     }
     if (!this._contextPromise) {
       const loader = this._contextLoader ?? (() => this.loadReal());
@@ -159,7 +166,23 @@ export class LlamaProvider implements EmbeddingProvider {
     return this._contextPromise;
   }
 
-  private async loadReal(): Promise<LlamaEmbeddingContextLike> {
+  /** See `EmbeddingProvider.warmUp`. Never rejects: a failure here is left
+   * for the first real call, which loads again and reports its own error. */
+  warmUp(): Promise<void> {
+    this._warmUp ??= (async () => {
+      try {
+        if (this._context || this._contextPromise) return;
+        // Same test as ensureModel's, so it finds the file and never downloads.
+        if (!statSync(join(this._cacheDir, this._ggufFile)).isFile()) return;
+        this._context = await (this._contextLoader ?? (() => this.loadReal("never")))();
+      } catch {}
+    })();
+    return this._warmUp;
+  }
+
+  /** `build: "never"` makes a missing llama.cpp binary an error; by default
+   * node-llama-cpp then downloads the source and compiles it. */
+  private async loadReal(build?: "never"): Promise<LlamaEmbeddingContextLike> {
     const modelPath = await ensureModel(
       this._ggufRepo,
       this._ggufFile,
@@ -167,24 +190,10 @@ export class LlamaProvider implements EmbeddingProvider {
       undefined,
       this._onDownloadProgress,
     );
-    const { getLlama } = await import("node-llama-cpp");
-    const llama = await getLlama();
-    // `gpuLayers: "auto"` (node-llama-cpp's own default — offload as many
-    // layers as fit in available VRAM, computed against the model's actual
-    // size). Do NOT use `-1`: that's llama-cpp-python's "offload all
-    // layers" convention (the PLAN text this was ported from carried it
-    // over from the Python provider), but node-llama-cpp v3 does not
-    // special-case -1 — it isn't `"auto"`/`"max"`/a valid non-negative
-    // layer count, and empirically resolves to 0 layers offloaded, i.e.
-    // pure CPU inference (confirmed on real hardware: `model.gpuLayers`
-    // came back `0 of 24` with `-1`, and a real `qkb embed --full` ran at
-    // CPU-band throughput, ~4 chunks/s). `"auto"` was chosen over the
-    // alternative explicit `"max"` ("store all layers in VRAM. If there's
-    // not enough VRAM, an error will be thrown. Use with caution." — see
-    // node_modules/node-llama-cpp/dist/evaluator/LlamaModel/LlamaModel.d.ts)
-    // specifically for `"auto"`'s graceful degradation on machines with
-    // less VRAM than this one; `"max"` would hard-fail there instead.
-    const model = await llama.loadModel({ modelPath, gpuLayers: "auto" });
+    return loadGguf(modelPath, (model) => this.createContext(model), build);
+  }
+
+  private async createContext(model: LlamaModel): Promise<LlamaEmbeddingContextLike> {
     this._loadedModel = model;
     // Request the context explicitly at the model's own trained size
     // (2048 for embeddinggemma-300M — matches the Python provider's
@@ -207,15 +216,14 @@ export class LlamaProvider implements EmbeddingProvider {
     // vector came only from the LAST <=512-token slice, with no context
     // from earlier text. `embedRaw` truncates every input below
     // `contextSize`, so it always fits in one batch.
-    const embeddingContext = await model.createEmbeddingContext({
-      contextSize,
-      batchSize: contextSize,
-    });
+    const embeddingContext = await withAllThreads(() =>
+      model.createEmbeddingContext({ contextSize, batchSize: contextSize }),
+    );
     return {
       contextSize,
       tokenize: (text) => model.tokenize(text),
       detokenize: (tokens) => model.detokenize(tokens as Parameters<typeof model.detokenize>[0]),
-      getEmbeddingFor: (input) => embeddingContext.getEmbeddingFor(input),
+      getEmbeddingFor: (input) => evaluate(() => embeddingContext.getEmbeddingFor(input)),
       dispose: () => embeddingContext.dispose(),
     };
   }

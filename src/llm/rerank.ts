@@ -12,7 +12,8 @@ import { createHash } from "node:crypto";
 import { parse } from "node:path";
 import type { Config } from "../config.js";
 import type { DownloadProgressFn } from "../embed/models.js";
-import { ensureModel } from "../embed/models.js";
+import { ensureModel, loadGguf } from "../embed/models.js";
+import { evaluate, rerankThreads, withAllThreads } from "../embed/runtime.js";
 
 export interface Reranker {
   /** Relevance of each doc to `query`, in [0, 1], same order as `docs`. */
@@ -44,7 +45,7 @@ export class FakeReranker implements Reranker {
 
 /** Structural shape of node-llama-cpp's `LlamaRankingContext` we use. */
 interface RankingContextLike {
-  rankAll(query: string, documents: string[]): Promise<number[]>;
+  rank(query: string, document: string): Promise<number>;
   dispose(): Promise<void>;
 }
 
@@ -95,13 +96,15 @@ export class LlamaReranker implements Reranker {
         undefined,
         this.onDownloadProgress,
       );
-      const { getLlama } = await import("node-llama-cpp");
-      const llama = await getLlama();
-      const model = await llama.loadModel({ modelPath, gpuLayers: "auto" });
-      const ctx = await model.createRankingContext({
-        contextSize: Math.min(model.trainContextSize, RERANK_CONTEXT_SIZE),
+      return loadGguf(modelPath, async (model) => {
+        const ctx = await withAllThreads(() =>
+          model.createRankingContext({
+            contextSize: Math.min(model.trainContextSize, RERANK_CONTEXT_SIZE),
+            threads: rerankThreads(),
+          }),
+        );
+        return { ctx, model: model as unknown as ModelLike };
       });
-      return { ctx, model: model as unknown as ModelLike };
     })().catch((e: unknown) => {
       this.loading = undefined;
       throw e;
@@ -134,19 +137,15 @@ export class LlamaReranker implements Reranker {
         unseen.push({ text, key });
       }
     }
-    if (unseen.length > 0) {
-      const batch = ctx.rankAll(
-        query,
-        unseen.map((u) => u.text),
-      );
-      unseen.forEach(({ text, key }, i) => {
-        const score = batch.then((s) => s[i] ?? 0);
-        this.remember(key, score);
-        byText.set(text, score);
-        // A failure is not a score: let the next call try again.
-        score.catch(() => {
-          if (this.scores.get(key) === score) this.scores.delete(key);
-        });
+    let last: Promise<unknown> = Promise.resolve();
+    for (const { text, key } of unseen) {
+      const score = last.then(() => evaluate(() => ctx.rank(query, text)));
+      last = score;
+      this.remember(key, score);
+      byText.set(text, score);
+      // A failure is not a score: let the next call try again.
+      score.catch(() => {
+        if (this.scores.get(key) === score) this.scores.delete(key);
       });
     }
     return Promise.all(fitted.map((t) => byText.get(t) as Promise<number>));

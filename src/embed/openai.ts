@@ -25,6 +25,7 @@ interface EmbeddingsResponse {
 }
 
 export class OpenAIProvider implements EmbeddingProvider {
+  readonly batchSize = BATCH;
   private readonly _baseUrl: string;
   private readonly _apiKey: string | null;
   private readonly _model: string;
