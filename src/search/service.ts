@@ -17,7 +17,7 @@ import type { QueryExpander, QueryVariant } from "../llm/expand.js";
 import { blendScore, type Reranker, words } from "../llm/rerank.js";
 import { hasMatchMarkers } from "./bm25.js";
 import { SearchValidationError } from "./errors.js";
-import { Filters } from "./filters.js";
+import { buildFilterClause, Filters } from "./filters.js";
 import { type RankedResult, search as runSearch } from "./hybrid.js";
 import { type HydratedResult, hydrate } from "./hydrate.js";
 
@@ -76,11 +76,13 @@ export function resolveVaultScope(cfg: Config, filters: Filters): Filters {
  * Throws (all as `SearchValidationError`, mirroring Python's `ValueError`) if:
  * - a `--full` re-embed is in progress or was interrupted — an untrustworthy
  *   index must not be searched silently (Python finding 2); every tier is
- *   blocked, bm25 included.
+ *   blocked, bm25 included. Checked again after retrieval, for a rebuild that
+ *   started while the search waited for a model.
  * - the resolved limit is < 1 — `--limit 0`/negative is rejected rather than
  *   silently becoming "unbounded" (SQLite `LIMIT -1`) or "10".
  * - a named vault isn't configured, or names are combined with `allVaults`
  *   (`resolveVaultScope`, which also applies the default vault scope).
+ * - a filter is malformed (`buildFilterClause`), such as an unparseable date.
  * - for vector-using tiers, `chunks_vec` was built at a different embedding
  *   dimension than `cfg` now expects (Python finding 5 — a friendly error
  *   instead of sqlite-vec's raw dimension error). bm25 never touches
@@ -98,27 +100,13 @@ export async function executeSearch(
   tier: string,
   extras: SearchExtras = {},
 ): Promise<HydratedResult[]> {
-  if (new Storage(conn).isIngestInProgress()) {
-    throw new SearchValidationError(
-      "index rebuild in progress or interrupted — re-run `qkb ingest --full` " +
-        "to finish re-embedding before searching",
-    );
-  }
+  assertIndexUsable(conn, cfg, tier);
   const resolvedLimit = limit ?? cfg.defaultLimit;
   if (resolvedLimit < 1) {
     throw new SearchValidationError(`limit must be >= 1, got ${resolvedLimit}`);
   }
-  if (tier !== "bm25") {
-    const tableDim = vectorTableDimension(conn);
-    if (tableDim !== null && tableDim !== cfg.embeddingDim) {
-      throw new SearchValidationError(
-        `embedding dimension changed since last ingest ` +
-          `(index is ${tableDim}-d, config is ${cfg.embeddingDim}-d) — ` +
-          `run \`qkb embed --full\` to re-embed the whole vault`,
-      );
-    }
-  }
   const scoped = resolveVaultScope(cfg, filters);
+  buildFilterClause(scoped); // Throws on a bad filter before any model runs.
   const warn = extras.onWarning ?? (() => {});
   let variants: QueryVariant[] = [];
   if (extras.expander && tier === "hybrid") {
@@ -130,7 +118,15 @@ export async function executeSearch(
   }
   const reranker = extras.reranker ?? null;
   const fetchN = reranker ? Math.max(resolvedLimit, cfg.rerankCandidates) : resolvedLimit;
-  let ranked = await runSearch(conn, cfg, provider, query, scoped, fetchN, tier, variants);
+  let ranked: RankedResult[];
+  try {
+    ranked = await runSearch(conn, cfg, provider, query, scoped, fetchN, tier, variants);
+  } finally {
+    // A rebuild may have started while this search waited for a model: its hits
+    // are then partial or from two models. In `finally` because the search may
+    // also have failed on the new vector table; this message replaces that one.
+    assertIndexUsable(conn, cfg, tier);
+  }
   if (reranker && ranked.length > 0) {
     try {
       ranked = await rerank(conn, reranker, query, ranked);
@@ -139,6 +135,27 @@ export async function executeSearch(
     }
   }
   return hydrate(conn, ranked.slice(0, resolvedLimit), undefined, cfg.siblingFields ?? []);
+}
+
+/** Throws while a full rebuild is unfinished, or when the vectors were built at
+ * another dimension than `cfg` expects. */
+function assertIndexUsable(conn: Database.Database, cfg: Config, tier: string): void {
+  if (new Storage(conn).isIngestInProgress()) {
+    throw new SearchValidationError(
+      "index rebuild in progress or interrupted — re-run `qkb ingest --full` " +
+        "to finish re-embedding before searching",
+    );
+  }
+  if (tier !== "bm25") {
+    const tableDim = vectorTableDimension(conn);
+    if (tableDim !== null && tableDim !== cfg.embeddingDim) {
+      throw new SearchValidationError(
+        `embedding dimension changed since last ingest ` +
+          `(index is ${tableDim}-d, config is ${cfg.embeddingDim}-d) — ` +
+          `run \`qkb embed --full\` to re-embed the whole vault`,
+      );
+    }
+  }
 }
 
 function errorMessage(e: unknown): string {

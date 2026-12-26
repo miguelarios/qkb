@@ -78,6 +78,22 @@ CREATE TABLE IF NOT EXISTS embedding_config (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- What the last read of each note gave, so that a later pass can skip it from
+-- its stat alone (#44, src/ingest/file-state.ts). Only a cache: any row may be
+-- missing or out of date. No foreign key, so other qkb versions can ignore it.
+CREATE TABLE IF NOT EXISTS file_sync_state (
+    vault_name    TEXT NOT NULL,
+    file_path     TEXT NOT NULL,
+    signature     TEXT NOT NULL,     -- device, inode, size, mtime and ctime (ns)
+    settings      TEXT NOT NULL,     -- hash of the qkb version and config it was parsed with
+    document_id   TEXT,              -- NULL: the note has no id
+    content_hash  TEXT,
+    metadata_hash TEXT,
+    body_line     INTEGER,
+    seen_at       INTEGER NOT NULL,  -- ms; first time this signature was seen
+    read_at       INTEGER NOT NULL,  -- ms; last time the note was read
+    PRIMARY KEY (vault_name, file_path)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_documents_type ON documents(type);
 CREATE INDEX IF NOT EXISTS idx_documents_effective_date ON documents(effective_date);
 CREATE INDEX IF NOT EXISTS idx_documents_vault ON documents(vault_name);
@@ -132,6 +148,7 @@ const ALL_TABLES = [
   "chunks",
   "context_descriptions",
   "embedding_config",
+  "file_sync_state",
   "documents",
   "meta",
 ];
