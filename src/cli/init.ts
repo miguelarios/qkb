@@ -91,6 +91,7 @@ embedding:
   # model: embeddinggemma
   # dimension: 768
   # ollama_host: http://host.docker.internal:11434
+  # ollama_keep_alive: 24h   # keep the model loaded between searches (-1 = forever)
 
   # Any OpenAI-compatible /v1/embeddings endpoint. The API key comes from the
   # QKB_OPENAI_API_KEY environment variable, never from this file.

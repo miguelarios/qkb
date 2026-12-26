@@ -19,6 +19,9 @@ export interface OllamaProviderOptions {
    * recognize) can still get correct task-prefixed prompts via config. */
   docTemplate?: string | null;
   queryTemplate?: string | null;
+  /** Sent as `keep_alive` only when set: it overrides the server's own
+   * OLLAMA_KEEP_ALIVE. */
+  keepAlive?: string | number | null;
   /** Injectable for tests. */
   fetchImpl?: typeof fetch;
 }
@@ -30,6 +33,7 @@ export class OllamaProvider implements EmbeddingProvider {
   private readonly _dim: number;
   private readonly _docFmt: string;
   private readonly _queryFmt: string;
+  private readonly _keepAlive: string | number | undefined;
   private readonly _fetch: typeof fetch;
 
   constructor(host: string, model: string, dimension: number, options: OllamaProviderOptions = {}) {
@@ -40,6 +44,7 @@ export class OllamaProvider implements EmbeddingProvider {
     this._docFmt = validatedTemplate("doc_template", options.docTemplate ?? null) ?? defaultDocFmt;
     this._queryFmt =
       validatedTemplate("query_template", options.queryTemplate ?? null) ?? defaultQueryFmt;
+    this._keepAlive = options.keepAlive ?? undefined;
     this._fetch = options.fetchImpl ?? fetch;
   }
 
@@ -70,7 +75,8 @@ export class OllamaProvider implements EmbeddingProvider {
         resp = await this._fetch(`${this._host}/api/embed`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ model: this._model, input: batch }),
+          // An undefined keep_alive is left out of the JSON.
+          body: JSON.stringify({ model: this._model, input: batch, keep_alive: this._keepAlive }),
         });
       } catch (e) {
         throw new Error(
