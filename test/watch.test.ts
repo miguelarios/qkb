@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Config, loadConfig } from "../src/config.js";
 import { connect } from "../src/db/schema.js";
 import { Storage } from "../src/db/storage.js";
@@ -171,6 +171,43 @@ describe("watch loop", () => {
     await new Promise((r) => setTimeout(r, 300));
     await watcher.stop();
     expect(runs).toBeGreaterThanOrEqual(2);
+    conn.close();
+  });
+
+  it("stop() cuts a pass short without sweeping or embedding, and the next pass finishes", async () => {
+    const conn = connect(cfg.dbPath, cfg.embeddingDim);
+    const provider = new FakeProvider(cfg.embeddingDim);
+    writeNote(cfg, "gone.md", ID1, "Its file is deleted before the pass that gets stopped.");
+    await reindexOnce(conn, cfg, provider);
+    unlinkSync(join(cfg.vaultPath, "gone.md"));
+    for (let i = 0; i < 5; i++) writeNote(cfg, `${i}.md`, ID2.replace(/.$/, `${3 + i}`), `n${i}`);
+
+    // Every note takes longer than ingest's yield budget, so the pass is
+    // still at its start when stop() is called.
+    const real = Storage.prototype.upsert;
+    const spy = vi.spyOn(Storage.prototype, "upsert").mockImplementation(function (
+      this: Storage,
+      ...args
+    ) {
+      const until = performance.now() + 10;
+      while (performance.now() < until);
+      return real.apply(this, args);
+    });
+    const embed = vi.spyOn(provider, "embed");
+    const watcher = startWatch(conn, cfg, provider, { intervalSec: 3600, runOnStart: false });
+    const pass = watcher.runNow();
+    await watcher.stop();
+    const stopped = await pass;
+    spy.mockRestore();
+    expect(stopped?.stats.indexed).toBeLessThan(5);
+    expect(stopped?.stats.deindexed).toBe(0);
+    expect(embed).not.toHaveBeenCalled();
+    expect(Object.keys(new Storage(conn).indexedPaths())).toContain("gone.md");
+
+    const next = await reindexOnce(conn, cfg, provider);
+    expect((stopped?.stats.indexed ?? 0) + next.stats.indexed).toBe(5);
+    expect(next.stats.deindexed).toBe(1);
+    expect(new Storage(conn).pendingChunks()).toEqual([]);
     conn.close();
   });
 });

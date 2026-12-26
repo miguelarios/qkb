@@ -318,7 +318,10 @@ incremental `ingest` + `embed` every `watch.interval` seconds (default 300).
 Changes from a sync client, an editor, or an agent writing notes show up
 within one interval. A no-change pass is cheap (content hashes), passes never
 overlap, and a failed pass (vault unmounted, embedding host down) is logged
-without stopping the server. The database runs in WAL mode, so a separate
+without stopping the server. Requests are answered while a pass runs (during a
+first index, from the notes indexed so far), and
+stopping the server ends a pass early; the next one picks up the rest. The
+database runs in WAL mode, so a separate
 `qkb ingest` can also run while a server is serving.
 
 As a safety net, ingest refuses to run when a vault that has indexed notes
