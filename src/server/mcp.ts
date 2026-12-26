@@ -105,12 +105,53 @@ function makeSlots(n: number): Lock {
   };
 }
 
+/** Queries that may run in a row before waiting document work gets a turn.
+ * High enough that a burst of searches is not held up by documents, low
+ * enough that nonstop searching can't stop the backlog. */
+export const MAX_QUERIES_IN_A_ROW = 8;
+
 /** Wrap a provider so its calls run one at a time. The watch loop's
  * `embedPending` and a search's `embedQuery` share one provider in the same
  * process, and a local model context (node-llama-cpp) must not be driven by
- * two calls at once. */
+ * two calls at once.
+ *
+ * Someone is waiting on a query, so queries go ahead of waiting document
+ * work, and `embed()` lets them in between slices of the provider's own
+ * `batchSize`. Slicing there means the provider makes the same requests as
+ * for the whole call. */
 export function serializeProvider(provider: EmbeddingProvider): EmbeddingProvider {
-  const lock = makeLock();
+  const queries: (() => Promise<void>)[] = [];
+  const documents: (() => Promise<void>)[] = [];
+  let running = false;
+  let queriesInARow = 0;
+
+  async function drain(): Promise<void> {
+    if (running) return;
+    running = true;
+    while (queries.length > 0 || documents.length > 0) {
+      const documentTurn =
+        queries.length === 0 || (documents.length > 0 && queriesInARow >= MAX_QUERIES_IN_A_ROW);
+      queriesInARow = documentTurn ? 0 : queriesInARow + 1;
+      await (documentTurn ? documents : queries).shift()?.();
+    }
+    running = false;
+  }
+
+  /** Queue `fn`. The queued job itself never rejects (only the caller's
+   * promise does), so a failed call can't stop `drain`. */
+  function enqueue<T>(queue: (() => Promise<void>)[], fn: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      queue.push(async () => {
+        try {
+          resolve(await fn());
+        } catch (e) {
+          reject(e);
+        }
+      });
+      void drain();
+    });
+  }
+
   return {
     get dimension() {
       return provider.dimension;
@@ -118,8 +159,16 @@ export function serializeProvider(provider: EmbeddingProvider): EmbeddingProvide
     get modelName() {
       return provider.modelName;
     },
-    embed: (texts) => lock(() => provider.embed(texts)),
-    embedQuery: (query) => lock(() => provider.embedQuery(query)),
+    async embed(texts) {
+      const size = provider.batchSize || texts.length;
+      const vectors: number[][] = [];
+      for (let i = 0; i < texts.length; i += size) {
+        const slice = texts.slice(i, i + size);
+        vectors.push(...(await enqueue(documents, () => provider.embed(slice))));
+      }
+      return vectors;
+    },
+    embedQuery: (query) => enqueue(queries, () => provider.embedQuery(query)),
     close: () => provider.close?.(),
   };
 }
@@ -436,7 +485,7 @@ export async function buildServer(cfg?: Config): Promise<McpServer> {
 }
 
 export interface ServeOptions {
-  /** Re-index on a timer while serving. */
+  /** Re-index on a timer, and soon after files change, while serving. */
   watch?: boolean;
   /** Seconds between re-index runs (default: config `watch.interval`). */
   interval?: number;
@@ -457,6 +506,7 @@ export function startServerWatch(ctx: QkbContext, intervalSec: number): Watcher 
     onError: (e) => {
       console.error(`qkb: re-index failed: ${e instanceof Error ? e.message : String(e)}`);
     },
+    onNotice: (message) => console.error(`qkb: ${message}`),
   });
   return {
     runNow: () => watcher.runNow(),

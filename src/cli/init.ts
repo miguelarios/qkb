@@ -105,8 +105,11 @@ embedding:
 #     project: Project this note belongs to
 
 # Seconds between re-index runs (\`qkb mcp --watch\`, \`qkb watch\`).
+# Changed files are also picked up within seconds where the filesystem reports
+# them; \`events: false\` leaves it to the timer alone.
 # watch:
 #   interval: 300
+#   events: true
 
 # Optional local models that re-score results / rewrite queries (slower).
 # rerank:

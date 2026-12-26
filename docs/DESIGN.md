@@ -321,6 +321,26 @@ CREATE TABLE embedding_config (
 -- Checked at ingestion time — if model changes, forces full re-embed
 ```
 
+### `file_sync_state`
+
+What the last read of each note gave, so that a later pass can skip the file from its stat alone (§7.1).
+
+```sql
+CREATE TABLE file_sync_state (
+    vault_name    TEXT NOT NULL,
+    file_path     TEXT NOT NULL,
+    signature     TEXT NOT NULL,           -- device, inode, size, mtime and ctime (ns)
+    settings      TEXT NOT NULL,           -- hash of the qkb version and config it was parsed with
+    document_id   TEXT,                    -- NULL: the note has no id
+    content_hash  TEXT,
+    metadata_hash TEXT,
+    body_line     INTEGER,
+    seen_at       INTEGER NOT NULL,        -- ms; first time this signature was seen
+    read_at       INTEGER NOT NULL,        -- ms; last time the note was read
+    PRIMARY KEY (vault_name, file_path)
+) WITHOUT ROWID;
+```
+
 ### Indexes
 
 ```sql
@@ -368,6 +388,8 @@ for md_file in walk_vault(vault_path):
     store_tags(fm["id"], fm.get("tags", []))         # junction table
     store_extra_metadata(fm["id"], fm)               # non-core frontmatter → metadata KV
 ```
+
+Before any of that, a file whose stat is unchanged is skipped without being opened (`src/ingest/file-state.ts`, table `file_sync_state`). Each read stores the file's device, inode, size, mtime and ctime with the parse result (id, content hash, metadata hash, body line). A row is used only while the index still holds exactly that result, the qkb version and parse settings are the same, the note was read again at least 3 seconds after that stat first appeared, the note has not had its hourly turn since that read, and the device is known to keep ctimes. In every other case the note is read. The turn comes at a minute derived from the note's path, so at the default interval each watch pass reads about a twelfth of the notes again, and an edit that no stat shows is indexed in the first pass after at most an hour. Runs more than an hour apart (`qkb ingest` by hand) read every note. The table is a cache: older qkb versions ignore it, and what they change in the index no longer matches it.
 
 Every mutation for one document happens in a single transaction — a crash mid-ingest never leaves a document half-indexed.
 
@@ -417,9 +439,12 @@ interface EmbeddingProvider {
   embedQuery(query: string): Promise<number[]>;
   readonly dimension: number;
   readonly modelName: string;
+  readonly batchSize?: number; // texts per request / inference call
   close?(): void;
 }
 ```
+
+The MCP server runs one provider call at a time. While `--watch` works through a backlog, a search's query goes ahead of waiting documents, which are embedded in slices of `batchSize` (`llama`: 1; `ollama`, `openai`: 32), so each query embedding waits for at most the slice in progress plus any queries before it (a search with query expansion embeds several). After 8 queries in a row, waiting documents get one slice, so constant searching slows the backlog but never stops it.
 
 | Provider (`embedding.provider`) | Class | Notes |
 |---|---|---|
@@ -617,7 +642,7 @@ qkb exposes two interfaces, the CLI and the MCP server (over stdio or Streamable
 # Ingestion (two-phase, ADR-014)
 qkb ingest [--full] [-v]     # structural index: documents, chunks, FTS (no model)
 qkb embed [--full]           # vectors for chunks that lack them (resumable)
-qkb watch [--interval S]     # re-run ingest + embed on a timer
+qkb watch [--interval S]     # re-run ingest + embed on changes + a timer
 
 # Search (four tiers)
 qkb search "query"              [filters] [--limit N]
@@ -649,7 +674,7 @@ qkb status [--json]          # index health, counts, pending vectors, last inges
 
 ### 9.2 MCP Server
 
-Exposes search and retrieval as MCP tools for LLM agents, over two transports: stdio (the client spawns qkb as a subprocess) and Streamable HTTP (one long-lived process, one model load, any number of clients). Both serve the same tools (`src/server/mcp.ts`); `--watch` on either re-indexes on a timer while serving.
+Exposes search and retrieval as MCP tools for LLM agents, over two transports: stdio (the client spawns qkb as a subprocess) and Streamable HTTP (one long-lived process, one model load, any number of clients). Both serve the same tools (`src/server/mcp.ts`); `--watch` on either re-indexes on file changes and on a timer while serving.
 
 ```yaml
 # Bare verbs: clients namespace tools by server (mcp__qkb__search), ADR-022.
@@ -684,7 +709,7 @@ tools:
 ```bash
 qkb mcp                                 # stdio (subprocess per client)
 qkb mcp --http                          # Streamable HTTP at http://127.0.0.1:8181/mcp
-qkb mcp --http --port 9000 --watch      # custom port, re-index every watch.interval
+qkb mcp --http --port 9000 --watch      # custom port, re-index on changes + every watch.interval
 qkb mcp --http --host 0.0.0.0           # all interfaces (containers, LAN)
 ```
 
@@ -730,6 +755,7 @@ qkb/
 │   ├── cli.ts                  # entry point: assembles the commander program
 │   ├── config.ts               # layered config: defaults, YAML file, env, flags
 │   ├── types.ts                # shared types: ParsedNote, results, etc.
+│   ├── threadpool.ts           # libuv pool size, reads in flight
 │   │
 │   ├── cli/                    # one module per command group
 │   │   ├── ingest.ts           # `ingest` (structural) + `embed` (vectors)
@@ -748,7 +774,10 @@ qkb/
 │   ├── ingest/                 # Subsystem 1
 │   │   ├── parser.ts           # frontmatter -> ParsedNote (lenient dates, aliases, fields)
 │   │   ├── chunker.ts          # break-point-scored chunking
+│   │   ├── file-state.ts       # which notes to skip because their stat is unchanged
+│   │   ├── vault-files.ts      # vault walk, reading notes ahead on a slow disk
 │   │   ├── pipeline.ts         # walk, diff, chunk, store, embed (multi-vault)
+│   │   ├── changes.ts          # filesystem events that bring the next re-index forward
 │   │   └── watch.ts            # timed re-index for long-running processes
 │   │
 │   ├── search/                 # Subsystem 2
@@ -859,6 +888,7 @@ mcp:                                  # HTTP transport only (`qkb mcp --http`)
 
 watch:
   interval: 300                       # seconds between re-index runs (`--watch`, `qkb watch`)
+  events: true                        # also re-index soon after files change; false = timer only
 
 rerank:                               # tier 4, optional (ADR-020)
   enabled: false
@@ -951,7 +981,7 @@ services:
 
 - **Obsidian Sync** (optional, ADR-026): the same image started with the command `obsidian-sync` runs `docker/obsidian-sync.mjs`, which installs Obsidian's `obsidian-headless` client from npm into its `/data` volume and runs `ob sync --continuous` for each vault set up with `ob sync-setup`. It writes `./vaults`; qkb mounts that folder read-only and indexes changes on its normal watch pass. The two services share nothing but the folder.
 
-No cron job is needed: the server re-indexes every `watch.interval` seconds (default 300). A one-off `docker exec qkb qkb ingest` also works while it serves (the database runs in WAL mode).
+No cron job is needed: the server re-indexes every `watch.interval` seconds (default 300), and sooner when the filesystem reports changes (`watch.events`; such a pass adds, updates and moves notes but leaves deletions to the timer, because a sync may write a deleted file again; the timer is the baseline because network and Docker Desktop bind mounts often report none). A one-off `docker exec qkb qkb ingest` also works while it serves (the database runs in WAL mode).
 
 ---
 
@@ -995,7 +1025,6 @@ Extraction by file type:
 ### Phase 4: Additional Enhancements (Future)
 
 - Web search UI served from the home server
-- Event-driven filesystem watching (watch mode today re-indexes on a timer)
 - Domain-specific extensions (e.g., recipe-aware chunking for a dedicated context)
 - Fine-tuned query expansion model (following QMD's approach)
 

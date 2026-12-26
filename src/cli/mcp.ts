@@ -61,7 +61,8 @@ async function runWatch(opts: { interval?: string }): Promise<void> {
   const conn = connect(cfgObj.dbPath, cfgObj.embeddingDim);
   const provider = await getProvider(cfgObj);
   const intervalSec = interval ?? cfgObj.watchInterval;
-  console.log(`Watching (re-index every ${intervalSec}s) — Ctrl-C to stop`);
+  const when = cfgObj.watchEvents ? "on changes and " : "";
+  console.log(`Watching (re-index ${when}every ${intervalSec}s) — Ctrl-C to stop`);
   const watcher = watch.startWatch(conn, cfgObj, provider, {
     intervalSec,
     onRun: (r) => {
@@ -71,6 +72,7 @@ async function runWatch(opts: { interval?: string }): Promise<void> {
     onError: (e) => {
       console.error(`re-index failed: ${e instanceof Error ? e.message : String(e)}`);
     },
+    onNotice: (message) => console.error(message),
   });
   // The watcher's timer is unref'd, so hold the process open until a signal.
   const keepAlive = setInterval(() => {}, 1 << 30);
@@ -96,13 +98,13 @@ export function registerMcpCommand(program: Command): void {
     .option("--http", "serve Streamable HTTP at /mcp instead of stdio")
     .option("--host <host>", "HTTP bind address (default 127.0.0.1; 0.0.0.0 in containers)")
     .option("--port <port>", "HTTP port (default 8181)")
-    .option("--watch", "re-index the vault(s) on a timer while serving")
+    .option("--watch", "re-index the vault(s) on changes and on a timer while serving")
     .option("--interval <seconds>", "seconds between re-index runs (default 300)")
     .action(action(runMcp));
 
   program
     .command("watch")
-    .description("Re-run ingest + embed on a timer until stopped")
+    .description("Re-run ingest + embed on changes and on a timer until stopped")
     .option("--interval <seconds>", "seconds between re-index runs (default 300)")
     .action(action(runWatch));
 }
