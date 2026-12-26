@@ -365,6 +365,40 @@ describe("db/storage", () => {
     expect(count(conn, "chunks_vec")).toBe(chunks.length);
   });
 
+  it("write_vectors skips chunks another connection embedded meanwhile", async () => {
+    const chunks = [0, 1, 2].map((index) => ({ index, text: `text ${index}`, tokenCount: 1 }));
+    const note = makeNote();
+    const dir = mkdtempSync(join(tmpdir(), "qkb-embed-race-"));
+    const conn = connect(join(dir, "t.db"), DIM);
+    const otherConn = connect(join(dir, "t.db"), DIM);
+    try {
+      const s = new Storage(conn);
+      s.upsert(note, contentHash(note.body), chunks, null);
+      const other = new Storage(otherConn);
+      // Both read the same work list before either writes.
+      const embed = async (pending: [number, string][]) => {
+        const vectors = await provider.embed(pending.map(([, text]) => text));
+        return pending.map(([id, text], i): [number, string, number[]] => [
+          id,
+          text,
+          vectors[i] as number[],
+        ]);
+      };
+      const mine = await embed(s.pendingChunks());
+      const theirs = await embed(other.pendingChunks());
+
+      expect(other.writeVectors(theirs.slice(0, 2))).toBe(2);
+      expect(s.writeVectors(mine)).toBe(1); // only the one still missing
+      expect(other.writeVectors(theirs)).toBe(0);
+      expect(s.pendingChunks()).toEqual([]);
+      expect(count(conn, "chunks_vec")).toBe(3);
+    } finally {
+      otherConn.close();
+      conn.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("mark/clear/isIngestInProgress roundtrip", () => {
     const s = new Storage(conn);
     expect(s.isIngestInProgress()).toBe(false);
