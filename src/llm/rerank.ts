@@ -8,6 +8,7 @@
  * is the same local GGUF QMD uses (Qwen3-Reranker-0.6B), run in-process by
  * node-llama-cpp; nothing leaves the machine.
  */
+import { createHash } from "node:crypto";
 import { parse } from "node:path";
 import type { Config } from "../config.js";
 import type { DownloadProgressFn } from "../embed/models.js";
@@ -58,10 +59,24 @@ interface ModelLike {
 const RERANK_CONTEXT_SIZE = 2048;
 /** Tokens reserved for the reranker's prompt template (QMD's figure). */
 const TEMPLATE_OVERHEAD = 512;
+/** Scores remembered per reranker: over 300 queries at the default 30
+ * candidates, in a few MB. */
+export const SCORE_CACHE_SIZE = 10_000;
+
+function scoreKey(query: string, text: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify([query, text]))
+    .digest("base64");
+}
 
 export class LlamaReranker implements Reranker {
   readonly modelName: string;
   private loading: Promise<{ ctx: RankingContextLike; model: ModelLike }> | undefined;
+  /** Score by `scoreKey`, least recently used first. The model scores a
+   * (query, passage) pair the same every time, so a repeated query, or the
+   * same one with another limit, only pays for passages it hasn't seen.
+   * Holding promises lets concurrent calls share a score being computed. */
+  private readonly scores = new Map<string, Promise<number>>();
 
   constructor(
     private readonly repo: string,
@@ -110,11 +125,39 @@ export class LlamaReranker implements Reranker {
       return tokens.length <= budget ? d : model.detokenize(tokens.slice(0, budget));
     });
     // Identical passages (duplicated notes, templates) are scored once.
-    const byText = new Map<string, number>();
-    for (const t of new Set(fitted)) {
-      byText.set(t, await evaluate(() => ctx.rank(query, t)));
+    const byText = new Map<string, Promise<number>>();
+    const unseen: { text: string; key: string }[] = [];
+    for (const text of new Set(fitted)) {
+      const key = scoreKey(query, text);
+      const known = this.scores.get(key);
+      if (known) {
+        this.remember(key, known);
+        byText.set(text, known);
+      } else {
+        unseen.push({ text, key });
+      }
     }
-    return fitted.map((t) => byText.get(t) ?? 0);
+    let last: Promise<unknown> = Promise.resolve();
+    for (const { text, key } of unseen) {
+      const score = last.then(() => evaluate(() => ctx.rank(query, text)));
+      last = score;
+      this.remember(key, score);
+      byText.set(text, score);
+      // A failure is not a score: let the next call try again.
+      score.catch(() => {
+        if (this.scores.get(key) === score) this.scores.delete(key);
+      });
+    }
+    return Promise.all(fitted.map((t) => byText.get(t) as Promise<number>));
+  }
+
+  /** Store a score as the most recently used, evicting the oldest. */
+  private remember(key: string, score: Promise<number>): void {
+    this.scores.delete(key);
+    this.scores.set(key, score);
+    if (this.scores.size > SCORE_CACHE_SIZE) {
+      this.scores.delete(this.scores.keys().next().value as string);
+    }
   }
 
   async close(): Promise<void> {
@@ -123,6 +166,7 @@ export class LlamaReranker implements Reranker {
     await ctx.dispose();
     await model.dispose();
     this.loading = undefined;
+    this.scores.clear();
   }
 }
 
