@@ -472,14 +472,16 @@ export class Storage {
    * Another process may have re-ingested the note while the model was busy. A
    * chunk that is gone, or whose text to embed is no longer the one given, is
    * skipped and so stays pending. (Ids are AUTOINCREMENT: a deleted chunk's id
-   * never comes back for other content.) Returns the number written. */
+   * never comes back for other content.) It may also have embedded the same
+   * chunk: the vector already there is kept. Returns the number written. */
   writeVectors(rows: [number, string, number[]][]): number {
     if (rows.length === 0) {
       return 0;
     }
     const current = this.conn.prepare(
       "SELECT c.chunk_text AS chunkText, d.fields_text AS fieldsText " +
-        "FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id = ?",
+        "FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id = ? " +
+        "AND NOT EXISTS (SELECT 1 FROM chunks_vec v WHERE v.chunk_id = c.id)",
     );
     const insertVec = this.conn.prepare(
       "INSERT INTO chunks_vec (chunk_id, embedding) VALUES (?,?)",
