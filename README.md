@@ -327,6 +327,11 @@ stopping the server ends a pass early; the next one picks up the rest. The
 database runs in WAL mode, so a separate
 `qkb ingest` can also run while a server is serving.
 
+On a slow disk such as a network folder, up to 16 notes are read at once. That
+needs a larger Node thread pool than the default 4: qkb asks for 20 threads on
+Node 22.18+ and 24.5+. On older releases, set `UV_THREADPOOL_SIZE=20` in the
+environment yourself, or only 3 are read at once. A value you set is kept.
+
 Where the filesystem reports changes, a pass starts 3 seconds after the last
 write, or a minute after the first if writes never pause. To keep the load
 low, such a pass starts no sooner than 15 seconds after the previous one, or

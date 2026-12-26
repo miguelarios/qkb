@@ -24,10 +24,11 @@
  * committed, and a re-run resumes from `pendingChunks()` rather than
  * restarting.
  *
- * Yielding: the structural ingest never truly awaits anything (nor does the
- * fake provider's `embed()`), so on its own it would hold the event loop for
- * the whole pass — 90 s for a first index of 10,000 notes — and an MCP server
- * running it from the watch loop could not answer a request until it ended.
+ * Yielding: on a fast disk the structural ingest never truly awaits anything
+ * (nor does the fake provider's `embed()`), so on its own it would hold the
+ * event loop for the whole pass — 90 s for a first index of 10,000 notes —
+ * and an MCP server running it from the watch loop could not answer a request
+ * until it ended. (Notes on a slow disk are awaited: see vault-files.ts.)
  * `ingestVault` therefore gives the loop a real macrotask turn (`setImmediate`
  * from `node:timers/promises`, which lets pending I/O, timers and signal
  * callbacks run) whenever it has worked for `YIELD_AFTER_MS`, between notes
@@ -48,7 +49,6 @@
  * contract above).
  */
 
-import { readdirSync } from "node:fs";
 import { basename, join, relative, sep } from "node:path";
 import { setImmediate as setImmediateAsync } from "node:timers/promises";
 import type Database from "better-sqlite3";
@@ -60,6 +60,7 @@ import { embeddingText, type IngestStats, renderFields } from "../types.js";
 import { chunkText } from "./chunker.js";
 import type { VectorImporter } from "./import.js";
 import { NoteDataError, parseNote } from "./parser.js";
+import { noteReader, vaultFiles } from "./vault-files.js";
 
 export interface IngestOptions {
   /** Inline-embed path: chunk AND embed every note as it's ingested (the
@@ -128,35 +129,6 @@ function makePacer(signal?: AbortSignal): () => Promise<boolean> {
     }
     return signal?.aborted ?? false;
   };
-}
-
-/** Recursively collect every `*.md` file under `dir` (absolute paths). */
-function collectMdFiles(dir: string): string[] {
-  const out: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...collectMdFiles(full));
-    } else if (entry.isFile() && entry.name.endsWith(".md")) {
-      out.push(full);
-    }
-  }
-  return out;
-}
-
-/** Mirror pipeline.py's `_vault_files`: `sorted(vault.rglob("*.md"))`, then
- * skip any whose vault-relative path has a dot-prefixed part (e.g. a note
- * inside `.obsidian/`). Python compares whole path strings; for the ASCII
- * paths this project deals in, JS's default string sort is equivalent. */
-function vaultFiles(vault: string): string[] {
-  return collectMdFiles(vault)
-    .sort()
-    .filter(
-      (p) =>
-        !relative(vault, p)
-          .split(sep)
-          .some((part) => part.startsWith(".")),
-    );
 }
 
 /** Short, user-facing reason for a skipped note (from a NoteDataError). Ports
@@ -309,19 +281,22 @@ export async function ingestVault(
     parseFailedPaths: Set<string>;
     files: string[];
   }
-  const runs: VaultRun[] = vaults.map((vault) => {
+  const runs: VaultRun[] = [];
+  for (const vault of vaults) {
     const vs = new Storage(conn, vault.name);
     const indexedPaths = new Map(Object.entries(vs.indexedPaths()));
-    return {
+    const files = await vaultFiles(vault.path, signal);
+    if (files === null) return stats; // aborted before any note was read
+    runs.push({
       vault,
       storage: vs,
       indexedPaths,
       previouslyIndexed: new Set(indexedPaths.values()),
       parseFailedIds: new Set<string>(),
       parseFailedPaths: new Set<string>(),
-      files: vaultFiles(vault.path),
-    };
-  });
+      files,
+    });
+  }
 
   // A vault that suddenly has NO notes while the index still holds some is
   // far more likely an unmounted volume or a sync client that hasn't started
@@ -341,9 +316,14 @@ export async function ingestVault(
     r.files.map((f): [VaultRun, string] => [r, f]),
   );
   const total = work.length;
+  const nextRead = noteReader(
+    work.map(([, path]) => path),
+    signal,
+  );
   let aborted = false;
   for (let i = 0; i < work.length; i++) {
-    if (await pace()) {
+    const read = await nextRead();
+    if ((await pace()) || read === null) {
       aborted = true;
       break;
     }
@@ -356,12 +336,14 @@ export async function ingestVault(
 
     let note: ReturnType<typeof parseNote>;
     try {
+      if ("error" in read) throw read.error;
       note = parseNote(
         path,
         run.vault.path,
         cfg.frontmatter,
         declaredFields,
         cfg.siblingFields ?? [],
+        read.file,
       );
     } catch (e) {
       // An opted-in note that can't be indexed (no id / unparseable date ->
