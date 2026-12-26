@@ -9,6 +9,7 @@ import { registerInitCommand } from "./cli/init.js";
 import { registerMcpCommand } from "./cli/mcp.js";
 import { registerSearchCommands } from "./cli/search.js";
 import { registerStatusCommand } from "./cli/status.js";
+import { raiseThreadPoolSize } from "./threadpool.js";
 import { readVersion } from "./version.js";
 
 /** Builds the full `qkb` command tree: `init`, `ingest`, `embed`, `search`,
@@ -112,5 +113,6 @@ function argv1Url(argv1: string): string {
 const isMainModule = process.argv[1] !== undefined && argv1Url(process.argv[1]) === import.meta.url;
 
 if (isMainModule) {
+  raiseThreadPoolSize();
   main(process.argv);
 }

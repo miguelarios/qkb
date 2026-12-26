@@ -793,8 +793,8 @@ describe("ingest/pipeline (provider path + embedPending)", () => {
 // practice — a `process.on("SIGINT", ...)` handler calling `process.exit()`
 // directly can't fire mid-loop when the loop never yields to the event loop
 // (structural ingest, provider=null, has zero internal `await`s). The fix
-// is this cooperative `options.signal` seam: each loop yields via a real
-// macrotask (`setImmediate`) and checks `signal.aborted` once per
+// is this cooperative `options.signal` seam: each loop yields via real
+// macrotasks (`setImmediate`) and checks `signal.aborted` once per
 // file/batch. These tests exercise that seam directly and deterministically
 // — no real OS signal, no timing race — verifying the two properties that
 // matter: the loop actually stops early, and (for ingestVault specifically)
@@ -888,5 +888,108 @@ describe("ingest/pipeline (cooperative abort — options.signal)", () => {
     expect(batches).toBe(1);
     expect(n).toBe(1); // only the first batch's vector was actually written
     expect(new Storage(conn).pendingChunks().length).toBe(2); // rest resumable
+  });
+});
+
+// A server ingests on the event loop that answers its requests, so a pass has
+// to let other work run between notes, signal or no signal. The slow note or
+// deletion is simulated by holding the thread for longer than the yield
+// budget; what is asserted is the order of events, not a duration.
+describe("ingest/pipeline (yielding to the event loop)", () => {
+  let conn: Database.Database;
+  let vault: string;
+  let cfg: Config;
+  const ids = [1, 2, 3, 4].map((n) => `f47ac10b-58cc-4372-a567-0e02b2c3d40${n}`);
+
+  beforeEach(() => {
+    conn = connect(":memory:", DIM);
+    vault = mkdtempSync(join(tmpdir(), "qkb-vault-"));
+    cfg = loadConfig("/nonexistent/qkb-test-config.yaml", {});
+    cfg.vaultPath = vault;
+    ids.forEach((id, i) => {
+      writeNote(vault, `${i}.md`, id, { body: `note ${i}` });
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    conn.close();
+    rmSync(vault, { recursive: true, force: true });
+  });
+
+  function holdThread(): void {
+    const until = performance.now() + 10;
+    while (performance.now() < until);
+  }
+
+  /** Runs `fn` while counting event-loop turns; also records whether any
+   * turn found a transaction open on the ingest connection. */
+  async function countingTurns(fn: (turns: () => number) => Promise<unknown>): Promise<boolean> {
+    let turns = 0;
+    let sawTransaction = false;
+    let handle = setImmediate(function tick() {
+      turns++;
+      sawTransaction ||= conn.inTransaction;
+      handle = setImmediate(tick);
+    });
+    try {
+      await fn(() => turns);
+    } finally {
+      clearImmediate(handle);
+    }
+    return sawTransaction;
+  }
+
+  it("lets other work run between notes without a signal, never inside a transaction", async () => {
+    const seen: number[] = [];
+    const sawTransaction = await countingTurns((turns) =>
+      ingestVault(conn, cfg, {
+        onProgress: (_done, _total, current) => {
+          if (current === null) return;
+          seen.push(turns());
+          holdThread();
+        },
+      }),
+    );
+    expect(seen).toHaveLength(4);
+    expect(new Set(seen).size).toBe(4); // the loop turned between every two notes
+    expect(sawTransaction).toBe(false);
+  });
+
+  it("lets other work run between deletions", async () => {
+    await ingestVault(conn, cfg);
+    for (const i of [1, 2, 3]) unlinkSync(join(vault, `${i}.md`));
+    const real = Storage.prototype.delete;
+    const seen: number[] = [];
+    await countingTurns((turns) => {
+      vi.spyOn(Storage.prototype, "delete").mockImplementation(function (this: Storage, id) {
+        seen.push(turns());
+        real.call(this, id);
+        holdThread();
+      });
+      return ingestVault(conn, cfg);
+    });
+    expect(seen).toHaveLength(3);
+    expect(new Set(seen).size).toBe(3);
+  });
+
+  it("an abort during the deletion sweep stops it, and the next pass finishes it", async () => {
+    await ingestVault(conn, cfg);
+    for (const i of [1, 2, 3]) unlinkSync(join(vault, `${i}.md`));
+    const controller = new AbortController();
+    const real = Storage.prototype.delete;
+    const spy = vi.spyOn(Storage.prototype, "delete").mockImplementation(function (
+      this: Storage,
+      id,
+    ) {
+      real.call(this, id);
+      controller.abort();
+    });
+    expect((await ingestVault(conn, cfg, { signal: controller.signal })).deindexed).toBe(1);
+    spy.mockRestore();
+
+    const rest = await ingestVault(conn, cfg);
+    expect(rest).toMatchObject({ unchanged: 1, deindexed: 2 });
+    expect(Object.values(new Storage(conn).indexedPaths())).toEqual([ids[0]]);
   });
 });

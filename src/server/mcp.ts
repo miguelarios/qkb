@@ -411,7 +411,7 @@ export async function buildServer(cfg?: Config): Promise<McpServer> {
 }
 
 export interface ServeOptions {
-  /** Re-index on a timer while serving. */
+  /** Re-index on a timer, and soon after files change, while serving. */
   watch?: boolean;
   /** Seconds between re-index runs (default: config `watch.interval`). */
   interval?: number;
@@ -432,6 +432,7 @@ export function startServerWatch(ctx: QkbContext, intervalSec: number): Watcher 
     onError: (e) => {
       console.error(`qkb: re-index failed: ${e instanceof Error ? e.message : String(e)}`);
     },
+    onNotice: (message) => console.error(`qkb: ${message}`),
   });
   return {
     runNow: () => watcher.runNow(),
