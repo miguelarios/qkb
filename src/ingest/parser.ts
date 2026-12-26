@@ -16,6 +16,7 @@ import matter from "gray-matter";
 // `yaml.load`/`yaml.CORE_SCHEMA` resolve correctly in both.
 import yaml from "js-yaml";
 import { type ParsedNote, RESERVED_METADATA_KEY } from "../types.js";
+import type { NoteFile } from "./vault-files.js";
 
 /**
  * An opted-in note (has `context` or `source`) cannot be indexed because of
@@ -399,6 +400,7 @@ export function parseNote(
   fmMap: Record<string, string[]>,
   declaredFields: string[] = [],
   siblingFields: string[] = [],
+  file: NoteFile = { raw: readFileSync(path, "utf-8") },
 ): ParsedNote | null {
   // gray-matter's default (js-yaml DEFAULT_SCHEMA) auto-parses YAML 1.1
   // timestamps into JS Date objects - which, unlike Python's tz-aware
@@ -406,7 +408,7 @@ export function parseNote(
   // emits "Z"). CORE_SCHEMA drops the timestamp type so date-like scalars
   // stay strings, letting us read the raw alias value for created_at exactly
   // like parser.py does via PyYAML's isoformat()-preserving datetime.
-  const raw = readFileSync(path, "utf-8");
+  const { raw } = file;
   const post = matter(raw, {
     engines: {
       yaml: (s: string) => yaml.load(s, { schema: yaml.CORE_SCHEMA }) as object,
@@ -431,7 +433,7 @@ export function parseNote(
   let effective = dateHit?.[1] ?? createdHit?.[1] ?? modifiedHit?.[1] ?? null;
   let createdAt: string;
   if (effective === null) {
-    const mtime = statSync(path).mtime;
+    const mtime = file.mtime ?? statSync(path).mtime;
     effective = mtime.toISOString().slice(0, 10);
     createdAt = mtime.toISOString();
   } else {

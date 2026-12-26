@@ -4,7 +4,7 @@
  * handshake and no `Mcp-Session-Id` — and, through the SDK's stateless
  * fallback, clients still on a 2025 revision. Either way every `POST /mcp`
  * gets a fresh `McpServer` over the one shared `QkbContext` (connection,
- * provider, lock), so there is no session table to leak and any number of
+ * models), so there is no session table to leak and any number of
  * clients can connect — while the embedding model is still loaded only once
  * per process. Every qkb tool returns one result and sends no progress, so
  * 2026-07-28 responses are plain JSON bodies. The 2025-era fallback answers
@@ -92,7 +92,8 @@ export async function startHttpServer(
         }
         const path = new URL(req.url ?? "/", "http://localhost").pathname;
         if (path === "/health" && req.method === "GET") {
-          const documents = await ctx.withLock(() => new Storage(ctx.conn).stats().documents);
+          // Synchronous, so it answers while tool calls wait on a model.
+          const documents = new Storage(ctx.conn).stats().documents;
           sendJson(res, 200, { status: "ok", documents });
           return;
         }

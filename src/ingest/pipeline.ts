@@ -24,38 +24,44 @@
  * committed, and a re-run resumes from `pendingChunks()` rather than
  * restarting.
  *
- * Cooperative cancellation (`options.signal`): both loops below are, in
- * practice, fully synchronous per-iteration work (structural ingest never
- * awaits at all; the fake provider's `embed()` resolves without a real
- * event-loop yield either) — so with no `signal` passed, Node never returns
- * control to the event loop until the whole loop finishes, and an external
- * SIGINT-style interruption request would silently never be observed until
- * then. When a caller passes `signal`, each iteration `await`s a real
- * macrotask yield (`setImmediate` from `node:timers/promises` — scheduled in
- * the "check" phase, after the "poll" phase where Node processes pending
- * signal callbacks) before checking `signal.aborted`, giving a caller's own
- * `SIGINT` handler (which calls `AbortController.abort()`) an actual chance
- * to run between iterations. On abort, `ingestVault` stops before touching
- * another file and returns immediately — skipping the deletion sweep and the
- * final embedding-config commit entirely, mirroring how Python's
- * `KeyboardInterrupt` propagates out of `ingest_vault` mid-loop in
- * `pipeline.py` (nothing after the `for` loop ever runs); `embedPending`
- * stops before starting another batch (already-written batches stay
- * committed per its normal resumability contract above).
+ * Yielding: on a fast disk the structural ingest never truly awaits anything
+ * (nor does the fake provider's `embed()`), so on its own it would hold the
+ * event loop for the whole pass — 90 s for a first index of 10,000 notes —
+ * and an MCP server running it from the watch loop could not answer a request
+ * until it ended. (Notes on a slow disk are awaited: see vault-files.ts.)
+ * `ingestVault` therefore gives the loop a real macrotask turn (`setImmediate`
+ * from `node:timers/promises`, which lets pending I/O, timers and signal
+ * callbacks run) whenever it has worked for `YIELD_AFTER_MS`, between notes
+ * and between deletions. Every write is its own synchronous transaction, so
+ * none is ever open across a yield. One note is never split: a huge one still
+ * holds the loop until it is stored.
+ *
+ * Cooperative cancellation (`options.signal`): those turns also let a caller's
+ * own `SIGINT` handler (which calls `AbortController.abort()`) run;
+ * `signal.aborted` is checked before every file. On abort, `ingestVault`
+ * stops before touching another file and returns immediately — skipping the
+ * deletion sweep and the final embedding-config commit entirely, mirroring
+ * how Python's `KeyboardInterrupt` propagates out of `ingest_vault` mid-loop
+ * in `pipeline.py` (nothing after the `for` loop ever runs). An abort during
+ * the sweep stops it before the next deletion; the next pass finishes it.
+ * `embedPending` yields and checks before every batch when it has a `signal`
+ * (already-written batches stay committed per its normal resumability
+ * contract above).
  */
 
-import { readdirSync } from "node:fs";
 import { basename, join, relative, sep } from "node:path";
 import { setImmediate as setImmediateAsync } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import { type Config, configuredVaults, type Vault } from "../config.js";
 import { vectorTableDimension } from "../db/schema.js";
-import { contentHash, Storage } from "../db/storage.js";
+import { contentHash, metadataHash, Storage } from "../db/storage.js";
 import type { EmbeddingProvider } from "../embed/types.js";
-import { embeddingText, type IngestStats, renderFields } from "../types.js";
+import { embeddingText, type IngestStats, type ParsedNote, renderFields } from "../types.js";
 import { chunkText } from "./chunker.js";
+import { FileStates, forgetOtherVaults } from "./file-state.js";
 import type { VectorImporter } from "./import.js";
 import { NoteDataError, parseNote } from "./parser.js";
+import { noteReader, unlessAborted, vaultFiles } from "./vault-files.js";
 
 export interface IngestOptions {
   /** Inline-embed path: chunk AND embed every note as it's ingested (the
@@ -64,7 +70,7 @@ export interface IngestOptions {
    * later. Only this path applies the model/dim consistency guard, the
    * `ingest_in_progress` sentinel, and the vector-table rebuild on `--full`. */
   provider?: EmbeddingProvider | null;
-  /** Re-chunk and re-upsert every note, ignoring the content-hash fast path.
+  /** Re-chunk and re-upsert every note, ignoring the stat and content-hash fast paths.
    * No stored vector is kept, so the next `embedPending` recomputes them all:
    * the index cannot tell that `doc_template` or a model's weights changed.
    * With a provider, also rebuilds+re-embeds the whole vault under the
@@ -77,10 +83,16 @@ export interface IngestOptions {
    * Reasons: `no id`, `no date`, `duplicate id (also …)`, `parse error: …`.
    * A true opt-out (parseNote returns null) is silently ignored, NOT reported. */
   onSkip?: (path: string, reason: string) => void;
-  /** Cooperative cancellation — see the module docstring. Checked (with a
-   * yield first) once per file; when aborted, the loop stops before the next
-   * file and the deletion sweep / embedding-config commit are skipped. */
+  /** Cooperative cancellation — see the module docstring. Checked once per
+   * file; when aborted, the loop stops before the next file and the deletion
+   * sweep / embedding-config commit are skipped. */
   signal?: AbortSignal;
+  /** Internal, for the watch loop's event-driven passes: false leaves notes
+   * whose files are gone in the index, for a later full pass to remove. Such
+   * a pass often runs while a sync is still replacing files, and a note that
+   * comes back would have to be embedded again. Only a note whose path now
+   * holds another indexed note is removed, or both would be found there. */
+  sweep?: boolean;
   /** `qkb ingest --import-from` (#60): other qkb databases to copy vectors
    * from instead of embedding. Inline-embed path: each chunk found there is
    * not sent to the provider. Both paths: after the walk, every chunk still
@@ -105,33 +117,21 @@ export interface EmbedOptions {
   signal?: AbortSignal;
 }
 
-/** Recursively collect every `*.md` file under `dir` (absolute paths). */
-function collectMdFiles(dir: string): string[] {
-  const out: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...collectMdFiles(full));
-    } else if (entry.isFile() && entry.name.endsWith(".md")) {
-      out.push(full);
-    }
-  }
-  return out;
-}
+/** How long `ingestVault` works before letting the event loop turn. */
+const YIELD_AFTER_MS = 5;
 
-/** Mirror pipeline.py's `_vault_files`: `sorted(vault.rglob("*.md"))`, then
- * skip any whose vault-relative path has a dot-prefixed part (e.g. a note
- * inside `.obsidian/`). Python compares whole path strings; for the ASCII
- * paths this project deals in, JS's default string sort is equivalent. */
-function vaultFiles(vault: string): string[] {
-  return collectMdFiles(vault)
-    .sort()
-    .filter(
-      (p) =>
-        !relative(vault, p)
-          .split(sep)
-          .some((part) => part.startsWith(".")),
-    );
+/** Returns a function to await between units of work: it yields a real
+ * macrotask once `YIELD_AFTER_MS` has passed since the last yield (or since
+ * the pacer was made), and resolves true when `signal` is aborted. */
+function makePacer(signal?: AbortSignal): () => Promise<boolean> {
+  let last = performance.now();
+  return async () => {
+    if (performance.now() - last >= YIELD_AFTER_MS) {
+      await setImmediateAsync();
+      last = performance.now();
+    }
+    return signal?.aborted ?? false;
+  };
 }
 
 /** Short, user-facing reason for a skipped note (from a NoteDataError). Ports
@@ -151,7 +151,8 @@ function skipReason(msg: string): string {
  * in one shot). The vector-consistency guards and the model/dim commit only
  * apply to the inline-embed path.
  *
- * Incremental: unchanged bodies are skipped (frontmatter-only changes still
+ * Incremental: a file whose stat did not change is not opened (see
+ * file-state.ts), unchanged bodies are skipped (frontmatter-only changes still
  * refresh metadata), and a deletion sweep de-indexes docs whose files are
  * gone — guarded so a transient parse failure never causes silent search data
  * loss. Ports `ingest_vault` from pipeline.py branch-for-branch, including the
@@ -163,7 +164,9 @@ export async function ingestVault(
   options: IngestOptions = {},
 ): Promise<IngestStats> {
   const { provider = null, full = false, onProgress, onSkip, signal, importFrom = null } = options;
+  const { sweep = true } = options;
   const storage = new Storage(conn, cfg.vaultName);
+  const pace = makePacer(signal);
   let rebuilt = false;
 
   if (importFrom !== null) {
@@ -281,20 +284,32 @@ export async function ingestVault(
     // by id alone.
     parseFailedPaths: Set<string>;
     files: string[];
+    relPaths: string[]; // of `files`, with `/` separators
+    states: FileStates;
   }
-  const runs: VaultRun[] = vaults.map((vault) => {
+  const runs: VaultRun[] = [];
+  for (const vault of vaults) {
     const vs = new Storage(conn, vault.name);
     const indexedPaths = new Map(Object.entries(vs.indexedPaths()));
-    return {
+    const files = await vaultFiles(vault.path, signal);
+    if (files === null) return stats; // aborted before any note was read
+    const relPaths = files.map((f) => relative(vault.path, f).split(sep).join("/"));
+    const states = new FileStates(conn, vault, cfg);
+    if (!full && files.length > 0) {
+      await unlessAborted(states.load(relPaths, missingLines), signal);
+    }
+    runs.push({
       vault,
       storage: vs,
       indexedPaths,
       previouslyIndexed: new Set(indexedPaths.values()),
       parseFailedIds: new Set<string>(),
       parseFailedPaths: new Set<string>(),
-      files: vaultFiles(vault.path),
-    };
-  });
+      files,
+      relPaths,
+      states,
+    });
+  }
 
   // A vault that suddenly has NO notes while the index still holds some is
   // far more likely an unmounted volume or a sync client that hasn't started
@@ -302,7 +317,7 @@ export async function ingestVault(
   // wipe that vault's index; a genuinely emptied vault can be cleared by
   // removing it from the config (its docs are then swept as orphans).
   for (const r of runs) {
-    if (r.files.length === 0 && r.previouslyIndexed.size > 0) {
+    if (sweep && r.files.length === 0 && r.previouslyIndexed.size > 0) {
       throw new Error(
         `vault "${r.vault.name}" (${r.vault.path}) has no notes but ${r.previouslyIndexed.size} ` +
           "are indexed from it — is it mounted? Refusing to de-index.",
@@ -310,38 +325,47 @@ export async function ingestVault(
     }
   }
 
-  const work: [VaultRun, string][] = runs.flatMap((r) =>
-    r.files.map((f): [VaultRun, string] => [r, f]),
+  const work: [VaultRun, string, string][] = runs.flatMap((r) =>
+    r.files.map((f, i): [VaultRun, string, string] => [r, f, r.relPaths[i] as string]),
   );
   const total = work.length;
+  const nextRead = noteReader(
+    work.map(([, path]) => path),
+    signal,
+    work.map(([run, , relPath]) => run.states.get(relPath)?.signature),
+  );
   let aborted = false;
   for (let i = 0; i < work.length; i++) {
-    if (signal) {
-      // Real macrotask yield (only paid when a caller opted in — see module
-      // docstring) so a pending SIGINT-triggered `abort()` actually gets a
-      // chance to run before we touch another file.
-      await setImmediateAsync();
-      if (signal.aborted) {
-        aborted = true;
-        break;
-      }
+    const read = await nextRead();
+    if ((await pace()) || read === null) {
+      aborted = true;
+      break;
     }
-    const [run, path] = work[i] as [VaultRun, string];
-    const { indexedPaths, parseFailedIds, parseFailedPaths } = run;
+    const [run, path, relPath] = work[i] as [VaultRun, string, string];
+    const { indexedPaths, parseFailedIds, parseFailedPaths, states } = run;
     const vaultStorage = run.storage;
-    const relPath = relative(run.vault.path, path).split(sep).join("/");
     onProgress?.(i, total, vaults.length > 1 ? `${run.vault.name}/${relPath}` : relPath);
     stats.scanned++;
 
-    let note: ReturnType<typeof parseNote>;
+    let note: ParsedNote | null = null; // null too when it was not opened
+    let noteId: string | null;
+    let signature: string | undefined;
     try {
-      note = parseNote(
-        path,
-        run.vault.path,
-        cfg.frontmatter,
-        declaredFields,
-        cfg.siblingFields ?? [],
-      );
+      if ("error" in read) throw read.error;
+      if ("unchanged" in read) {
+        noteId = states.get(relPath)?.documentId ?? null;
+      } else {
+        note = parseNote(
+          path,
+          run.vault.path,
+          cfg.frontmatter,
+          declaredFields,
+          cfg.siblingFields ?? [],
+          read.file,
+        );
+        noteId = note?.id ?? null;
+        signature = read.file.signature;
+      }
     } catch (e) {
       // An opted-in note that can't be indexed (no id / unparseable date ->
       // NoteDataError), or an unexpected parse failure. Skip cleanly with a
@@ -358,22 +382,46 @@ export async function ingestVault(
       continue;
     }
 
-    if (note === null) {
+    if (noteId === null) {
       // No `id`: not indexed (#33). Not added to `seen`, so the sweep below
       // removes any prior entry for a note that lost its id.
       stats.skipped++;
       stats.withoutId = (stats.withoutId ?? 0) + 1;
+      if (signature !== undefined) {
+        states.record(relPath, signature, {
+          documentId: null,
+          contentHash: null,
+          metadataHash: null,
+          bodyLine: null,
+        });
+      }
       continue;
     }
 
-    if (seen.has(note.id)) {
-      onSkip?.(path, `duplicate id (also ${basename(seen.get(note.id) as string)})`);
+    if (seen.has(noteId)) {
+      onSkip?.(path, `duplicate id (also ${basename(seen.get(noteId) as string)})`);
       stats.skipped++;
       continue;
     }
-    seen.set(note.id, path);
+    seen.set(noteId, path);
+
+    if (note === null) {
+      // Not opened: the index holds what reading it would give.
+      stats.unchanged++;
+      continue;
+    }
 
     const chash = contentHash(note.body);
+    if (signature !== undefined) {
+      // Before the document is stored: should that fail, the row does not
+      // match the index and is not used.
+      states.record(relPath, signature, {
+        documentId: note.id,
+        contentHash: chash,
+        metadataHash: metadataHash(note, run.vault.name),
+        bodyLine: note.bodyLine ?? null,
+      });
+    }
     const stored = storage.getContentHash(note.id);
     if (stored === chash && !full) {
       // Body unchanged. Refresh frontmatter-derived metadata only if it
@@ -431,6 +479,11 @@ export async function ingestVault(
   }
 
   onProgress?.(total, total, null);
+  for (const r of runs) r.states.finish(r.relPaths);
+  forgetOtherVaults(
+    conn,
+    vaults.map((v) => v.name),
+  );
 
   // True iff some file failed to parse at a path we don't recognize from a
   // prior run: a renamed note that also fails to parse can't be linked back
@@ -464,8 +517,21 @@ export async function ingestVault(
   // permanently de-indexing a present-but-renamed note (silent search data
   // loss). The deferred deletion self-heals as soon as a run has zero parse
   // failures.
-  for (const gone of previouslyIndexed) {
+  let candidates = previouslyIndexed;
+  if (!sweep) {
+    const taken = new Set(seen.values());
+    candidates = new Set(
+      runs.flatMap((r) =>
+        [...r.indexedPaths].flatMap(([p, id]) => (taken.has(join(r.vault.path, p)) ? [id] : [])),
+      ),
+    );
+  }
+  for (const gone of candidates) {
     if (seen.has(gone)) continue;
+    // One deletion takes ~20 ms at 10,000 notes, so a sweep of many must
+    // yield too. Stopping here is safe: every file was already walked, and
+    // what is left is still indexed for the next pass to find.
+    if (await pace()) return stats;
     if (parseFailedIds.has(gone) || unresolvedFailures) {
       if (full && rebuilt) {
         // A --full that WIPED the vector table left this protected doc with
