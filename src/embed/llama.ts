@@ -86,6 +86,8 @@ export interface LlamaProviderOptions {
 }
 
 export class LlamaProvider implements EmbeddingProvider {
+  /** `embedRaw` runs one inference per text. */
+  readonly batchSize = 1;
   private readonly _ggufRepo: string;
   private readonly _ggufFile: string;
   private readonly _cacheDir: string;

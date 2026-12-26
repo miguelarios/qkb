@@ -1,5 +1,5 @@
 # qkb as a network MCP service: Streamable HTTP on :8181, re-indexing the
-# mounted vault(s) on a timer. See the README's "Running as a service".
+# mounted vault(s) on changes and a timer. See the README's "Running as a service".
 #
 #   docker run -p 8181:8181 -v ./config:/config -v qkb-data:/data \
 #     -v /path/to/Notes:/vaults/Notes:ro ghcr.io/miguelarios/qkb
