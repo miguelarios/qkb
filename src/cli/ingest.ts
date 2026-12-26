@@ -233,10 +233,15 @@ export async function runEmbed(opts: { full?: boolean }): Promise<void> {
     reportAbortAndExit(EMBED_ABORT_MESSAGE);
   }
 
-  if (n === 0) {
+  // Notes re-ingested by another process during the run: see embedPending().
+  const left = new Storage(conn, cfgObj.vaultName).pendingChunks().length;
+  if (n === 0 && left === 0) {
     console.log("✓ all chunks already embedded");
   } else {
     console.log(`✓ embedded ${n} chunk(s)`);
+  }
+  if (left > 0) {
+    console.log(`${left} chunk(s) changed or added meanwhile — run qkb embed again`);
   }
 }
 
@@ -244,7 +249,10 @@ export function registerIngestCommands(program: Command): void {
   program
     .command("ingest")
     .description("Build the keyword index (fast, no model needed). Run `qkb embed` after.")
-    .option("--full", "re-chunk every note (e.g. after changing chunk settings)")
+    .option(
+      "--full",
+      "re-chunk every note (e.g. after changing chunk settings); the next embed redoes every vector",
+    )
     .option("-v, --verbose", "list every skipped note")
     .option(
       "--import-from <db...>",

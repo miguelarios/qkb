@@ -14,6 +14,8 @@ import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
+import type { Llama, LlamaModel } from "node-llama-cpp";
+import { sharedLlama } from "./runtime.js";
 
 export function ggufUrl(repo: string, filename: string): string {
   return `https://huggingface.co/${repo}/resolve/main/${filename}`;
@@ -113,4 +115,47 @@ export async function ensureModel(
   }
   process.stderr.write(`qkb: model cached at ${target}\n`);
   return target;
+}
+
+let lastLoad: Promise<unknown> = Promise.resolve();
+
+/** Loads a GGUF and runs `setup` (its context, session, ...) on it, one load
+ * at a time across the embedder, reranker and expander. `"auto"` sizes a model
+ * against the GPU memory free at that moment, so a second model loading before
+ * the first has its context would count the same memory twice. If `setup`
+ * fails the model is freed again. A model that is already loaded never waits
+ * here, and neither do downloads. `setup` must not load another model.
+ * `build` is passed to `sharedLlama`. */
+export function loadGguf<T>(
+  modelPath: string,
+  setup: (model: LlamaModel, llama: Llama) => Promise<T>,
+  build?: "never",
+): Promise<T> {
+  const load = lastLoad.then(async () => {
+    const llama = await sharedLlama(build);
+    // `gpuLayers: "auto"` (node-llama-cpp's own default — offload as many
+    // layers as fit in available VRAM, computed against the model's actual
+    // size). Do NOT use `-1`: that's llama-cpp-python's "offload all
+    // layers" convention (the PLAN text this was ported from carried it
+    // over from the Python provider), but node-llama-cpp v3 does not
+    // special-case -1 — it isn't `"auto"`/`"max"`/a valid non-negative
+    // layer count, and empirically resolves to 0 layers offloaded, i.e.
+    // pure CPU inference (confirmed on real hardware: `model.gpuLayers`
+    // came back `0 of 24` with `-1`, and a real `qkb embed --full` ran at
+    // CPU-band throughput, ~4 chunks/s). `"auto"` was chosen over the
+    // alternative explicit `"max"` ("store all layers in VRAM. If there's
+    // not enough VRAM, an error will be thrown. Use with caution." — see
+    // node_modules/node-llama-cpp/dist/evaluator/LlamaModel/LlamaModel.d.ts)
+    // specifically for `"auto"`'s graceful degradation on machines with
+    // less VRAM than this one; `"max"` would hard-fail there instead.
+    const model = await llama.loadModel({ modelPath, gpuLayers: "auto" });
+    try {
+      return await setup(model, llama);
+    } catch (e) {
+      await model.dispose().catch(() => {});
+      throw e;
+    }
+  });
+  lastLoad = load.catch(() => {});
+  return load;
 }

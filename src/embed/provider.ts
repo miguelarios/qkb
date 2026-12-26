@@ -48,6 +48,7 @@ export async function getProvider(
       return new OllamaProvider(cfg.ollamaHost, cfg.embeddingModel, cfg.embeddingDim, {
         docTemplate: cfg.embeddingDocTemplate,
         queryTemplate: cfg.embeddingQueryTemplate,
+        keepAlive: cfg.ollamaKeepAlive,
       });
     case "openai":
       return new OpenAIProvider(
