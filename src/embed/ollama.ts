@@ -27,6 +27,7 @@ export interface OllamaProviderOptions {
 }
 
 export class OllamaProvider implements EmbeddingProvider {
+  readonly batchSize = BATCH;
   private readonly _host: string;
   private readonly _model: string;
   private readonly _dim: number;

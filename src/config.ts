@@ -50,6 +50,9 @@ export interface Config {
   mcpAllowedOrigins: string[];
   /** Seconds between automatic re-index runs in watch mode. */
   watchInterval: number;
+  /** Watch mode also re-indexes soon after files change, not only on the
+   * timer. */
+  watchEvents: boolean;
   /** Rerank hybrid results with a cross-encoder (#37). Off by default. */
   rerankEnabled: boolean;
   rerankProvider: string;
@@ -263,6 +266,7 @@ const FILE_MAP: FileEntry[] = [
   ["mcp", "port", "mcpPort", num],
   ["mcp", "allowed_origins", "mcpAllowedOrigins", (v, w) => toList(v, w)],
   ["watch", "interval", "watchInterval", num],
+  ["watch", "events", "watchEvents", (v) => toBool(v)],
   ["rerank", "enabled", "rerankEnabled", (v) => toBool(v)],
   ["rerank", "provider", "rerankProvider", str],
   ["rerank", "gguf_repo", "rerankGgufRepo", str],
@@ -371,6 +375,7 @@ const ENV_MAP: EnvEntry[] = [
   ["QKB_MCP_PORT", "mcpPort", (v) => Number(v)],
   ["QKB_ALLOWED_ORIGINS", "mcpAllowedOrigins", (v) => toList(v)],
   ["QKB_WATCH_INTERVAL", "watchInterval", (v) => Number(v)],
+  ["QKB_WATCH_EVENTS", "watchEvents", (v) => toBool(v)],
   ["QKB_RERANK", "rerankEnabled", (v) => toBool(v)],
   ["QKB_RERANK_PROVIDER", "rerankProvider", (v) => String(v)],
   ["QKB_EXPANSION", "expansionEnabled", (v) => toBool(v)],
@@ -420,6 +425,7 @@ export function loadConfig(
     mcpPort: 8181,
     mcpAllowedOrigins: [],
     watchInterval: 300,
+    watchEvents: true,
     // Same local models QMD uses for reranking and query expansion.
     rerankEnabled: false,
     rerankProvider: "llama",
