@@ -13,8 +13,10 @@
  */
 import { statSync } from "node:fs";
 import { join, parse } from "node:path";
+import type { LlamaModel } from "node-llama-cpp";
 import type { DownloadProgressFn } from "./models.js";
-import { ensureModel } from "./models.js";
+import { ensureModel, loadGguf } from "./models.js";
+import { evaluate, withAllThreads } from "./runtime.js";
 import { applyTemplate, defaultFormats, validatedTemplate } from "./templates.js";
 import type { EmbeddingProvider } from "./types.js";
 
@@ -86,6 +88,8 @@ export interface LlamaProviderOptions {
 }
 
 export class LlamaProvider implements EmbeddingProvider {
+  /** `embedRaw` runs one inference per text. */
+  readonly batchSize = 1;
   private readonly _ggufRepo: string;
   private readonly _ggufFile: string;
   private readonly _cacheDir: string;
@@ -186,24 +190,10 @@ export class LlamaProvider implements EmbeddingProvider {
       undefined,
       this._onDownloadProgress,
     );
-    const { getLlama } = await import("node-llama-cpp");
-    const llama = await getLlama(build && { build });
-    // `gpuLayers: "auto"` (node-llama-cpp's own default — offload as many
-    // layers as fit in available VRAM, computed against the model's actual
-    // size). Do NOT use `-1`: that's llama-cpp-python's "offload all
-    // layers" convention (the PLAN text this was ported from carried it
-    // over from the Python provider), but node-llama-cpp v3 does not
-    // special-case -1 — it isn't `"auto"`/`"max"`/a valid non-negative
-    // layer count, and empirically resolves to 0 layers offloaded, i.e.
-    // pure CPU inference (confirmed on real hardware: `model.gpuLayers`
-    // came back `0 of 24` with `-1`, and a real `qkb embed --full` ran at
-    // CPU-band throughput, ~4 chunks/s). `"auto"` was chosen over the
-    // alternative explicit `"max"` ("store all layers in VRAM. If there's
-    // not enough VRAM, an error will be thrown. Use with caution." — see
-    // node_modules/node-llama-cpp/dist/evaluator/LlamaModel/LlamaModel.d.ts)
-    // specifically for `"auto"`'s graceful degradation on machines with
-    // less VRAM than this one; `"max"` would hard-fail there instead.
-    const model = await llama.loadModel({ modelPath, gpuLayers: "auto" });
+    return loadGguf(modelPath, (model) => this.createContext(model), build);
+  }
+
+  private async createContext(model: LlamaModel): Promise<LlamaEmbeddingContextLike> {
     this._loadedModel = model;
     // Request the context explicitly at the model's own trained size
     // (2048 for embeddinggemma-300M — matches the Python provider's
@@ -226,15 +216,14 @@ export class LlamaProvider implements EmbeddingProvider {
     // vector came only from the LAST <=512-token slice, with no context
     // from earlier text. `embedRaw` truncates every input below
     // `contextSize`, so it always fits in one batch.
-    const embeddingContext = await model.createEmbeddingContext({
-      contextSize,
-      batchSize: contextSize,
-    });
+    const embeddingContext = await withAllThreads(() =>
+      model.createEmbeddingContext({ contextSize, batchSize: contextSize }),
+    );
     return {
       contextSize,
       tokenize: (text) => model.tokenize(text),
       detokenize: (tokens) => model.detokenize(tokens as Parameters<typeof model.detokenize>[0]),
-      getEmbeddingFor: (input) => embeddingContext.getEmbeddingFor(input),
+      getEmbeddingFor: (input) => evaluate(() => embeddingContext.getEmbeddingFor(input)),
       dispose: () => embeddingContext.dispose(),
     };
   }
