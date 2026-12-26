@@ -11,6 +11,10 @@ import { nativeBinding } from "./native.js";
  * the vault, so the next ingest + embed rebuilds it. */
 export const SCHEMA_VERSION = 2;
 
+/** Tokenizer of `documents_fts`. bm25.ts asks it for the terms of a query, so
+ * both must stay the same. */
+export const FTS_TOKENIZER = "porter unicode61";
+
 // v2 (#33–#36): every note with an `id` is indexed; `context`/`source` are
 // ordinary declared fields rather than columns; aliases and headings rank as
 // their own FTS columns; wikilinks are stored as edges.
@@ -39,7 +43,7 @@ CREATE TABLE IF NOT EXISTS documents (
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
     title, aliases, headings, tags, sibling_fields, fields, body, type, doc_id UNINDEXED,
-    tokenize='porter unicode61'
+    tokenize='${FTS_TOKENIZER}'
 );
 CREATE TABLE IF NOT EXISTS chunks (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
