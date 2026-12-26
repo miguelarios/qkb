@@ -3,6 +3,7 @@
  * `legacy/python/src/qkb/cli.py`. */
 import type { Command } from "commander";
 import { getProvider } from "../embed/provider.js";
+import { viaServer } from "../embed/server.js";
 import { getExpander } from "../llm/expand.js";
 import { getReranker } from "../llm/rerank.js";
 import { executeSearch } from "../search/service.js";
@@ -35,12 +36,17 @@ async function doSearch(
   // wire this callback: stderr progress writes would be inappropriate
   // output for an MCP stdio server to emit mid-tool-call).
   const downloadRenderer = tier === "bm25" ? null : createDownloadProgressRenderer();
+  const onWarning = (m: string): void => console.error(`warning: ${m}`);
   const provider =
     tier === "bm25"
       ? null
-      : await getProvider(cfgObj, {
-          onDownloadProgress: (received, total) => downloadRenderer?.update(received, total),
-        });
+      : viaServer(
+          await getProvider(cfgObj, {
+            onDownloadProgress: (received, total) => downloadRenderer?.update(received, total),
+          }),
+          cfgObj,
+          { onWarning },
+        );
   // --rerank/--expand (or --no-*) override the config's rerank/expansion
   // `enabled`; both stages load their model on first use.
   const onProgress = (received: number, total: number | null) =>
@@ -58,7 +64,7 @@ async function doSearch(
       filtersFromOpts(opts),
       limitFromOpts(opts),
       tier,
-      { reranker, expander, onWarning: (m) => console.error(`warning: ${m}`) },
+      { reranker, expander, onWarning },
     );
   } catch (e) {
     // executeSearch/buildFilterClause throw SearchValidationError (extends

@@ -16,6 +16,9 @@ export interface Config {
   /** How long Ollama keeps the model loaded after a request. Null: not sent,
    * so the server's own setting (OLLAMA_KEEP_ALIVE) applies. */
   ollamaKeepAlive: string | number | null;
+  /** Base URL of a running `qkb mcp --http` that CLI and stdio MCP
+   * searches ask for the query's vector instead of loading the model. Null = never ask. */
+  serverUrl: string | null;
   embeddingDocTemplate: string | null;
   embeddingQueryTemplate: string | null;
   localGgufRepo: string;
@@ -249,6 +252,7 @@ const FILE_MAP: FileEntry[] = [
   ["embedding", "dimension", "embeddingDim", num],
   ["embedding", "ollama_host", "ollamaHost", str],
   ["embedding", "ollama_keep_alive", "ollamaKeepAlive", keepAlive],
+  ["embedding", "server_url", "serverUrl", optStr],
   ["embedding", "doc_template", "embeddingDocTemplate", optStr],
   ["embedding", "query_template", "embeddingQueryTemplate", optStr],
   ["embedding", "local_gguf_repo", "localGgufRepo", str],
@@ -364,6 +368,7 @@ const ENV_MAP: EnvEntry[] = [
   ["QKB_EMBEDDING_DIM", "embeddingDim", (v) => Number(v)],
   ["QKB_OLLAMA_HOST", "ollamaHost", (v) => String(v)],
   ["QKB_OLLAMA_KEEP_ALIVE", "ollamaKeepAlive", (v) => keepAlive(v, "QKB_OLLAMA_KEEP_ALIVE")],
+  ["QKB_SERVER_URL", "serverUrl", (v) => (v ? String(v) : null)],
   ["QKB_EMBEDDING_DOC_TEMPLATE", "embeddingDocTemplate", (v) => (v ? String(v) : null)],
   ["QKB_EMBEDDING_QUERY_TEMPLATE", "embeddingQueryTemplate", (v) => (v ? String(v) : null)],
   ["QKB_LOCAL_GGUF_REPO", "localGgufRepo", (v) => String(v)],
@@ -403,6 +408,7 @@ export function loadConfig(
     embeddingDim: 768,
     ollamaHost: "http://localhost:11434",
     ollamaKeepAlive: null,
+    serverUrl: null,
     embeddingDocTemplate: null,
     embeddingQueryTemplate: null,
     localGgufRepo: "ggml-org/embeddinggemma-300M-GGUF",

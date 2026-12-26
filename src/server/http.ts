@@ -11,7 +11,9 @@
  * with a one-message SSE stream (`text/event-stream`), which those clients
  * must accept anyway.
  *
- * Also serves `GET /health` for container probes.
+ * Also serves `GET /health` for container probes, and `POST /embed`, which
+ * embeds one search query for a CLI or stdio session on the same model
+ * (src/embed/server.ts).
  *
  * DNS-rebinding guard: a browser page on some other site can make requests
  * to a server bound on localhost. Requests that carry an `Origin` header
@@ -21,12 +23,13 @@
  * send no `Origin` and are unaffected.
  */
 
-import { createServer, type Server, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { Storage } from "../db/storage.js";
-import { createMcpServer, type QkbContext } from "./mcp.js";
+import { embeddingIdentity, MAX_EMBED_BODY_BYTES } from "../embed/server.js";
+import { createMcpServer, makeLock, type QkbContext } from "./mcp.js";
 
 /** Largest JSON-RPC request body accepted. qkb requests are tiny. */
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -56,6 +59,50 @@ function jsonRpcError(res: ServerResponse, status: number, code: number, message
   sendJson(res, status, { jsonrpc: "2.0", error: { code, message }, id: null });
 }
 
+/** `POST /embed`: `{query, embedding}` -> `{embedding, vector}`, where
+ * `embedding` says what makes the vectors (`embeddingIdentity`). When the
+ * caller's differs, only the server's is returned and no model is loaded. */
+async function handleEmbed(
+  ctx: QkbContext,
+  inTurn: ReturnType<typeof makeLock>,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  // destroyOnReturn would close the socket before the 413 is sent.
+  for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > MAX_EMBED_BODY_BYTES) {
+      res.setHeader("connection", "close");
+      sendJson(res, 413, { error: "query too long" });
+      return;
+    }
+    chunks.push(chunk);
+  }
+  let body: { query?: unknown; embedding?: Record<string, unknown> } | null = null;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+  } catch {
+    // answered below
+  }
+  if (typeof body?.query !== "string" || !body.embedding || typeof body.embedding !== "object") {
+    sendJson(res, 400, { error: "expected {query, embedding}" });
+    return;
+  }
+  const theirs = body.embedding;
+  const embedding = embeddingIdentity(ctx.cfg, ctx.provider);
+  const same = Object.entries(embedding).every(([k, v]) => theirs[k] === v);
+  const query = body.query;
+  // The provider runs one call at a time itself, so this needs no ctx.withLock
+  // (it touches no index) and does not wait for a running search. Queries wait
+  // for each other here, so that one whose client gave up is never embedded.
+  const vector = same
+    ? await inTurn(() => (req.socket.destroyed ? undefined : ctx.provider.embedQuery(query)))
+    : undefined;
+  sendJson(res, 200, { embedding, vector });
+}
+
 export interface HttpServerOptions {
   host: string;
   port: number;
@@ -82,6 +129,8 @@ export async function startHttpServer(
   });
   const handleMcp = toNodeHandler(mcp, { onerror: logError, maxRequestBodySize: MAX_BODY_BYTES });
 
+  const embedInTurn = makeLock();
+
   const server = createServer((req, res) => {
     void (async () => {
       try {
@@ -95,6 +144,10 @@ export async function startHttpServer(
           // Synchronous, so it answers while tool calls wait on a model.
           const documents = new Storage(ctx.conn).stats().documents;
           sendJson(res, 200, { status: "ok", documents });
+          return;
+        }
+        if (path === "/embed" && req.method === "POST") {
+          await handleEmbed(ctx, embedInTurn, req, res);
           return;
         }
         if (path !== "/mcp") {

@@ -128,6 +128,37 @@ embedding:
 The OpenAI API key is read from the `QKB_OPENAI_API_KEY` environment
 variable only — it's never stored in `config.yaml`.
 
+### Faster CLI and stdio MCP searches with a running server
+
+`qkb query` and `qkb vsearch` load the `llama` model on every run, which takes
+seconds; the search itself takes about a tenth of one. `qkb mcp` over stdio
+loads it once per session, and each session (desktop clients start one each)
+keeps its own copy in memory. If `qkb mcp --http` is already running, let them
+use the model it has loaded:
+
+```yaml
+embedding:
+  server_url: http://127.0.0.1:8181    # or QKB_SERVER_URL; unset by default
+```
+
+Only the query text is sent, only to that URL, and only its vector comes back.
+Your local index is still what gets searched, so output is the same. The
+server must run the same qkb version with the same embedding settings. If it
+doesn't, or can't be reached within half a second, or doesn't answer within two
+(for example while it is loading its model or embedding notes), qkb prints one
+warning on stderr and loads the model itself. A stdio session then keeps using
+its own model until it ends; start a new session to use the server again.
+
+- `qkb search` (keywords only) needs no model and never contacts the server.
+- Reranking and query expansion still load their own models locally, and
+  `qkb embed`, `qkb watch` and `qkb mcp --watch` still embed notes locally.
+- `qkb mcp --http` itself ignores the setting, so a shared config file is safe.
+- The setting is ignored for `ollama` and `openai`, which load nothing locally.
+- Prefer an IP address or `localhost`: if a host name's DNS server is down, results still
+  print, but the command may take a few more seconds to exit.
+- qkb never starts a server for you. The server has no authentication, and plain
+  `http://` sends the query unencrypted, so keep it on a machine or network you trust.
+
 ## Configuration reference
 
 `~/.config/qkb/config.yaml` (or `config.yml`; all keys optional; shown with their defaults).
@@ -163,6 +194,7 @@ embedding:
   local_gguf_file: embeddinggemma-300M-Q8_0.gguf
   model_cache_dir: ~/.cache/qkb/models
   openai_base_url: ""                                  # optional override (empty = unset)
+  server_url: ""                                       # running `qkb mcp --http` to borrow the model from (empty = unset)
   # doc_template / query_template: optional explicit "{t}"-placeholder prompt
   # templates, overriding the per-model default asymmetric prefixing.
 
@@ -255,6 +287,7 @@ Only the keys below have a `QKB_*` environment-variable override — `chunking`,
 | `embedding.local_gguf_file` | `QKB_LOCAL_GGUF_FILE` |
 | `embedding.model_cache_dir` | `QKB_MODEL_CACHE_DIR` |
 | `embedding.openai_base_url` | `QKB_OPENAI_BASE_URL` |
+| `embedding.server_url` | `QKB_SERVER_URL` |
 | *(no `config.yaml` key — env only)* | `QKB_OPENAI_API_KEY` |
 | `mcp.host` | `QKB_MCP_HOST` |
 | `mcp.port` | `QKB_MCP_PORT` |
@@ -308,7 +341,7 @@ claude mcp add --transport http qkb http://127.0.0.1:8181/mcp
 ```
 
 The HTTP server is stateless (`POST /mcp`) and also serves
-`GET /health`. It binds to loopback by default. Requests from a browser page
+`GET /health` and `POST /embed` (see "Faster CLI and stdio MCP searches with a running server"). It binds to loopback by default. Requests from a browser page
 on another origin are refused unless that origin is listed in
 `mcp.allowed_origins` / `QKB_ALLOWED_ORIGINS` (protection against DNS
 rebinding). There is no authentication: on a shared network, keep it behind
