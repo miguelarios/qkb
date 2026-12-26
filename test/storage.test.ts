@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connect } from "../src/db/schema.js";
@@ -351,8 +354,12 @@ describe("db/storage", () => {
     expect(count(conn, "chunks_vec")).toBe(0);
 
     const embeddings = await provider.embed(pending.map(([, text]) => text));
-    const rows: [number, number[]][] = pending.map(([id], i) => [id, embeddings[i] as number[]]);
-    s.writeVectors(rows);
+    const rows = pending.map(([id, text], i): [number, string, number[]] => [
+      id,
+      text,
+      embeddings[i] as number[],
+    ]);
+    expect(s.writeVectors(rows)).toBe(chunks.length);
 
     expect(s.pendingChunks()).toEqual([]);
     expect(count(conn, "chunks_vec")).toBe(chunks.length);
@@ -372,5 +379,198 @@ describe("db/storage", () => {
     await ingestOne(conn, provider, note);
     const s = new Storage(conn);
     expect(s.indexedPaths()).toEqual({ [note.filePath]: note.id });
+  });
+
+  it("looks up the vectors it deletes instead of reading the whole vector table", async () => {
+    const chunks = [0, 1, 2].map((index) => ({ index, text: `text ${index}`, tokenCount: 1 }));
+    const vectors = await provider.embed(chunks.map((c) => c.text));
+    const s = new Storage(conn);
+    const write = (n: ParsedNote) => s.upsert(n, contentHash(n.body), chunks, vectors);
+    const [a, b, c] = ["a", "b", "c"].map((id) => makeNote({ id, filePath: `${id}.md` })) as [
+      ParsedNote,
+      ParsedNote,
+      ParsedNote,
+    ];
+    for (const n of [a, b, c]) write(n);
+
+    const spy = vi.spyOn(conn, "prepare");
+    const fresh = new Storage(conn);
+    fresh.upsert(a, contentHash("edited"), chunks, vectors);
+    fresh.updateMetadataIfChanged({ ...b, fields: { author: "Alice Smith" } }, contentHash(b.body));
+    fresh.delete("c");
+    const deletes = spy.mock.calls
+      .map(([sql]) => sql)
+      .filter((sql) => sql.startsWith("DELETE FROM chunks_vec"));
+    spy.mockRestore();
+
+    const plan = (sql: string) =>
+      conn
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(...Array(sql.split("?").length - 1).fill(1n))
+        .map((r) => (r as { detail: string }).detail);
+    expect(deletes.length).toBeGreaterThan(0);
+    const wholeTable = plan("DELETE FROM chunks_vec");
+    for (const sql of deletes) expect(plan(sql)).not.toEqual(wholeTable);
+    const left = conn
+      .prepare("SELECT c.document_id FROM chunks_vec v JOIN chunks c ON c.id = v.chunk_id")
+      .pluck();
+    expect(left.all()).toEqual(["a", "a", "a"]);
+    expect(count(conn, "chunks_vec")).toBe(3);
+  });
+
+  describe("finding a note's FTS row", () => {
+    const chunk = { index: 0, text: "text", tokenCount: 1 };
+    const note = (id: string, title = id) => makeNote({ id, title, filePath: `${id}.md` });
+    const write = (s: Storage, n: ParsedNote) => s.upsert(n, contentHash(n.body), [chunk]);
+
+    /** What an older qkb does to an existing note: it replaces the FTS row
+     * and knows nothing of `documents.fts_rowid`. */
+    function olderQkbRewrites(id: string): void {
+      conn.prepare("DELETE FROM documents_fts WHERE doc_id = ?").run(id);
+      conn
+        .prepare("INSERT INTO documents_fts (title, body, doc_id) VALUES (?,?,?)")
+        .run(id, id, id);
+    }
+
+    function ftsRows(): Record<string, string> {
+      const rows = conn.prepare("SELECT doc_id, title FROM documents_fts ORDER BY rowid").all() as {
+        doc_id: string;
+        title: string;
+      }[];
+      expect(rows.length).toBe(new Set(rows.map((r) => r.doc_id)).size); // one row per note
+      return Object.fromEntries(rows.map((r) => [r.doc_id, r.title]));
+    }
+
+    /** Notes whose `fts_rowid` is not their FTS row. */
+    function wrongRowids(): string[] {
+      const rows = conn
+        .prepare(
+          "SELECT id FROM documents WHERE fts_rowid IS NOT " +
+            "(SELECT rowid FROM documents_fts WHERE doc_id = documents.id)",
+        )
+        .all() as { id: string }[];
+      return rows.map((r) => r.id);
+    }
+
+    /** Runs `fn` with a fresh Storage and returns the FTS deletes it ran
+     * that read the whole table instead of looking up a rowid. */
+    function scanningDeletes(fn: (s: Storage) => void): string[] {
+      const spy = vi.spyOn(conn, "prepare");
+      fn(new Storage(conn));
+      const deletes = spy.mock.calls
+        .map(([sql]) => sql)
+        .filter((sql) => sql.startsWith("DELETE FROM documents_fts"));
+      spy.mockRestore();
+      return deletes.filter((sql) => {
+        const plan = conn
+          .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+          .all(...Array(sql.split("?").length - 1).fill(1n)) as { detail: string }[];
+        return !plan.some((r) => r.detail.includes("INDEX 0:="));
+      });
+    }
+
+    it("never scans the FTS table to write or delete a note", () => {
+      const scans = scanningDeletes((s) => {
+        for (const id of ["a", "b", "c"]) write(s, note(id));
+        write(s, note("a", "a2"));
+        s.updateMetadataIfChanged(note("b", "b2"), contentHash(note("b").body));
+        s.delete("c");
+        s.delete("never-indexed");
+      });
+      expect(scans).toEqual([]);
+      expect(ftsRows()).toEqual({ a: "a2", b: "b2" });
+      expect(wrongRowids()).toEqual([]);
+    });
+
+    it("scans once for an index from before fts_rowid, then not again", () => {
+      const dir = mkdtempSync(join(tmpdir(), "qkb-fts-rowid-"));
+      conn.close();
+      conn = connect(join(dir, "qkb.db"), DIM);
+      try {
+        for (const id of ["a", "b", "c"]) write(new Storage(conn), note(id));
+        conn.exec("ALTER TABLE documents DROP COLUMN fts_rowid");
+        conn.close();
+        conn = connect(join(dir, "qkb.db"), DIM);
+        expect(wrongRowids()).toEqual(["a", "b", "c"]); // opening alone writes nothing
+
+        expect(scanningDeletes((s) => write(s, note("b", "b2")))).toHaveLength(1);
+        expect(wrongRowids()).toEqual([]);
+        const scans = scanningDeletes((s) => {
+          write(s, note("a", "a2"));
+          s.delete("c");
+        });
+        expect(scans).toEqual([]);
+        expect(ftsRows()).toEqual({ a: "a2", b: "b2" });
+      } finally {
+        conn.close();
+        rmSync(dir, { recursive: true, force: true });
+        conn = connect(":memory:", DIM);
+      }
+    });
+
+    it("does not delete another note's row when an older qkb left the rowid stale", () => {
+      const s = new Storage(conn);
+      for (const id of ["a", "b", "c"]) write(s, note(id));
+      s.delete("b");
+      // FTS5 reuses freed rowids: c moves to 2, a to 3, c to 4.
+      for (const id of ["c", "a", "c"]) olderQkbRewrites(id);
+      const hint = conn.prepare("SELECT fts_rowid r FROM documents WHERE id = 'c'").get() as {
+        r: number;
+      };
+      const owner = conn
+        .prepare("SELECT doc_id FROM documents_fts WHERE rowid = ?")
+        .get(BigInt(hint.r));
+      expect(owner).toEqual({ doc_id: "a" });
+
+      write(s, note("c", "c2"));
+      expect(ftsRows()).toEqual({ a: "a", c: "c2" });
+      expect(wrongRowids()).toEqual([]);
+      olderQkbRewrites("a");
+      s.delete("a");
+      expect(ftsRows()).toEqual({ c: "c2" });
+    });
+
+    it("a metadata update survives another process writing at the same time", () => {
+      const dir = mkdtempSync(join(tmpdir(), "qkb-fts-lock-"));
+      const db = connect(join(dir, "qkb.db"), DIM);
+      const other = connect(join(dir, "qkb.db"), DIM);
+      other.pragma("busy_timeout = 0");
+      try {
+        write(new Storage(db), note("a"));
+        // The other process tries to commit right after this one's first read.
+        const prepare = db.prepare.bind(db);
+        const refused: unknown[] = [];
+        vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+          if (sql.startsWith("DELETE FROM documents_fts")) {
+            try {
+              other.exec("INSERT INTO embedding_config (key, value) VALUES ('k', 'v')");
+            } catch (e) {
+              refused.push((e as { code: string }).code);
+            }
+          }
+          return prepare(sql);
+        });
+        const changed = note("a", "a2");
+        expect(new Storage(db).updateMetadataIfChanged(changed, contentHash(changed.body))).toBe(
+          true,
+        );
+        expect(refused).toEqual(["SQLITE_BUSY"]);
+      } finally {
+        db.close();
+        other.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps rowids across VACUUM", () => {
+      const s = new Storage(conn);
+      for (const id of ["a", "b", "c", "d"]) write(s, note(id));
+      s.delete("a"); // a gap VACUUM would close if it renumbered
+      s.delete("c");
+      conn.exec("VACUUM");
+      expect(wrongRowids()).toEqual([]);
+      expect(scanningDeletes((st) => write(st, note("b", "b2")))).toEqual([]);
+      expect(ftsRows()).toEqual({ b: "b2", d: "d" });
+    });
   });
 });

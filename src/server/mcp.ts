@@ -13,16 +13,26 @@
  *
  * The embedding provider and SQLite connection are built ONCE here and
  * shared by every tool call (mirrors Python's finding-9 fix: no fresh
- * OllamaProvider/httpx.Client or full-DDL SQLite re-open per call). Unlike
- * Python's FastMCP, which forces every tool body to stay a synchronous
- * function so calls can never interleave against the shared conn/provider,
- * this SDK's tool callbacks are async — an `await` inside one call can yield
- * to the event loop before a concurrent call's own `await` resumes, so two
- * tool bodies COULD interleave statements against `conn`/`provider` without
- * an explicit guard. `withLock` below is a tiny promise-chain mutex that
- * serializes every tool body's conn/provider-touching region, restoring the
- * same "one call's DB work completes before the next starts" guarantee
- * Python gets for free from staying synchronous.
+ * OllamaProvider/httpx.Client or full-DDL SQLite re-open per call). Tool
+ * calls run concurrently, so a slow model call holds up only the calls that
+ * need the same model:
+ *
+ *  - Models: each one (embedder, reranker, expander) has its own lock, taken
+ *    per model call, because a local model context (node-llama-cpp) must not
+ *    be driven by two calls at once.
+ *  - SQLite: needs no lock. better-sqlite3 is synchronous, so only an `await`
+ *    lets another call run, and a search awaits only on models. Nothing on
+ *    the shared connection spans those awaits: tools open no transaction or
+ *    temp table, write nothing, and read every statement to its end
+ *    (`.get`/`.all`, never `.iterate`). What a search carries across an
+ *    `await` is its own local rows. KEEP IT THAT WAY: a tool that opened a
+ *    transaction around an `await` would need a lock again.
+ *  - Index changes: the stages of one search may see different commits (the
+ *    watch loop, or a `qkb` command, writes through its own connection).
+ *    `hydrate` skips notes deleted meanwhile, and `executeSearch` checks for
+ *    a full rebuild both before and after retrieval.
+ *
+ * Shutdown waits for the calls in flight (`closeWhenIdle`).
  */
 import { type CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport, serveStdio } from "@modelcontextprotocol/server/stdio";
@@ -60,8 +70,7 @@ function jsonResult(payload: unknown): CallToolResult {
 
 type Lock = <T>(fn: () => T | Promise<T>) => Promise<T>;
 
-/** Tiny promise-chain mutex — see module docstring for why the async tool
- * bodies below need this where Python's synchronous ones didn't. */
+/** Tiny promise-chain mutex: one per model (see the module docstring). */
 export function makeLock(): Lock {
   let tail: Promise<unknown> = Promise.resolve();
   return function withLock<T>(fn: () => T | Promise<T>): Promise<T> {
@@ -74,28 +83,122 @@ export function makeLock(): Lock {
   };
 }
 
+/** Reranking searches in progress at once. Each holds its candidates' text while
+ * it waits for the reranker, so a pile of them would hold a lot of memory. The
+ * reranker takes one at a time anyway; the others get theirs ready meanwhile,
+ * and a search that also expands has a third model to wait for. */
+const RERANK_SEARCHES = 3;
+
+/** Runs at most `n` calls at once and starts the rest in arrival order. */
+function makeSlots(n: number): Lock {
+  let free = n;
+  const waiting: (() => void)[] = [];
+  return async (fn) => {
+    if (free > 0) free--;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift(); // hands its slot over
+      if (next) next();
+      else free++;
+    }
+  };
+}
+
+/** Queries that may run in a row before waiting document work gets a turn.
+ * High enough that a burst of searches is not held up by documents, low
+ * enough that nonstop searching can't stop the backlog. */
+export const MAX_QUERIES_IN_A_ROW = 8;
+
 /** Wrap a provider so its calls run one at a time. The watch loop's
  * `embedPending` and a search's `embedQuery` share one provider in the same
  * process, and a local model context (node-llama-cpp) must not be driven by
- * two calls at once. */
+ * two calls at once.
+ *
+ * Someone is waiting on a query, so queries go ahead of waiting document
+ * work, and `embed()` lets them in between slices of the provider's own
+ * `batchSize`. Slicing there means the provider makes the same requests as
+ * for the whole call. */
 export function serializeProvider(provider: EmbeddingProvider): EmbeddingProvider {
-  const lock = makeLock();
+  const queries: (() => Promise<void>)[] = [];
+  const documents: (() => Promise<void>)[] = [];
+  let running = false;
+  let queriesInARow = 0;
+
+  async function drain(): Promise<void> {
+    if (running) return;
+    running = true;
+    while (queries.length > 0 || documents.length > 0) {
+      const documentTurn =
+        queries.length === 0 || (documents.length > 0 && queriesInARow >= MAX_QUERIES_IN_A_ROW);
+      queriesInARow = documentTurn ? 0 : queriesInARow + 1;
+      await (documentTurn ? documents : queries).shift()?.();
+    }
+    running = false;
+  }
+
+  /** Queue `fn`. The queued job itself never rejects (only the caller's
+   * promise does), so a failed call can't stop `drain`. */
+  function enqueue<T>(queue: (() => Promise<void>)[], fn: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      queue.push(async () => {
+        try {
+          resolve(await fn());
+        } catch (e) {
+          reject(e);
+        }
+      });
+      void drain();
+    });
+  }
+
   return {
     get dimension() {
       return provider.dimension;
     },
+    // Not behind the lock: it only loads, and the provider shares that load.
+    warmUp: async () => provider.warmUp?.(),
     get modelName() {
       return provider.modelName;
     },
-    embed: (texts) => lock(() => provider.embed(texts)),
-    embedQuery: (query) => lock(() => provider.embedQuery(query)),
+    async embed(texts) {
+      const size = provider.batchSize || texts.length;
+      const vectors: number[][] = [];
+      for (let i = 0; i < texts.length; i += size) {
+        const slice = texts.slice(i, i + size);
+        vectors.push(...(await enqueue(documents, () => provider.embed(slice))));
+      }
+      return vectors;
+    },
+    embedQuery: (query) => enqueue(queries, () => provider.embedQuery(query)),
     close: () => provider.close?.(),
   };
 }
 
+/** Wrap a reranker so its calls run one at a time, like `serializeProvider`. */
+function serializeReranker(reranker: Reranker): Reranker {
+  const lock = makeLock();
+  return {
+    modelName: reranker.modelName,
+    rank: (query, docs) => lock(() => reranker.rank(query, docs)),
+    close: async () => reranker.close?.(),
+  };
+}
+
+/** Wrap an expander so its calls run one at a time, like `serializeProvider`. */
+function serializeExpander(expander: QueryExpander): QueryExpander {
+  const lock = makeLock();
+  return {
+    modelName: expander.modelName,
+    expand: (query) => lock(() => expander.expand(query)),
+    close: async () => expander.close?.(),
+  };
+}
+
 /** Everything the tools share for the life of the process: config, one
- * SQLite connection, one embedding provider, and the lock serializing tool
- * bodies. The HTTP transport builds a fresh `McpServer` per request (it's
+ * SQLite connection, one of each model, and the record of tool calls in
+ * flight. The HTTP transport builds a fresh `McpServer` per request (it's
  * stateless) over this same context, so the model is loaded once. */
 export interface QkbContext {
   cfg: Config;
@@ -104,24 +207,38 @@ export interface QkbContext {
   /** Built up front but load their models only on first use. */
   reranker: Reranker;
   expander: QueryExpander;
-  withLock: Lock;
+  /** Run a reranking search once fewer than RERANK_SEARCHES are running. */
+  rerankSlot: Lock;
+  /** Run a tool body, counting it as in flight until it settles. */
+  track: <T>(fn: () => T | Promise<T>) => Promise<T>;
   close(): void;
+  /** `close()` once no tracked call is in flight, including calls that start
+   * while this waits. */
+  closeWhenIdle(): Promise<void>;
 }
 
 export async function createContext(cfg?: Config): Promise<QkbContext> {
   const cfgObj = cfg ?? loadConfig();
   const conn: Database.Database = connect(cfgObj.dbPath, cfgObj.embeddingDim);
   const provider = serializeProvider(await getProvider(cfgObj));
-  const reranker = getReranker(cfgObj);
-  const expander = getExpander(cfgObj);
+  const reranker = serializeReranker(getReranker(cfgObj));
+  const expander = serializeExpander(getExpander(cfgObj));
+  const inFlight = new Set<Promise<unknown>>();
   let closed = false;
-  return {
+  const ctx: QkbContext = {
     cfg: cfgObj,
     conn,
     provider,
     reranker,
     expander,
-    withLock: makeLock(),
+    rerankSlot: makeSlots(RERANK_SEARCHES),
+    track(fn) {
+      const run = (async () => fn())();
+      inFlight.add(run);
+      const done = () => inFlight.delete(run);
+      run.then(done, done);
+      return run;
+    },
     close() {
       if (closed) return;
       closed = true;
@@ -130,7 +247,12 @@ export async function createContext(cfg?: Config): Promise<QkbContext> {
       void expander.close?.();
       conn.close();
     },
+    async closeWhenIdle() {
+      while (inFlight.size > 0) await Promise.allSettled(inFlight);
+      ctx.close(); // no await since the check, so no call can start in between
+    },
   };
+  return ctx;
 }
 
 /** The `search` tool's description: what it searches, plus the vault names and
@@ -177,7 +299,7 @@ function searchToolDescription(cfg: Config): string {
  * provider open (the HTTP transport makes one server per request).
  */
 export function createMcpServer(ctx: QkbContext): McpServer {
-  const { cfg: cfgObj, conn, provider, reranker, expander, withLock } = ctx;
+  const { cfg: cfgObj, conn, provider, reranker, expander, rerankSlot, track } = ctx;
   const server = new McpServer({ name: "qkb", version: readVersion() });
 
   server.registerTool(
@@ -201,9 +323,10 @@ export function createMcpServer(ctx: QkbContext): McpServer {
       }),
     },
     async (args) => {
-      return withLock(async () => {
-        try {
-          const results = await executeSearch(
+      return track(async () => {
+        const useReranker = args.rerank ?? cfgObj.rerankEnabled;
+        const search = () =>
+          executeSearch(
             conn,
             cfgObj,
             provider,
@@ -222,11 +345,13 @@ export function createMcpServer(ctx: QkbContext): McpServer {
             args.limit ?? null,
             "hybrid",
             {
-              reranker: (args.rerank ?? cfgObj.rerankEnabled) ? reranker : null,
+              reranker: useReranker ? reranker : null,
               expander: (args.expand ?? cfgObj.expansionEnabled) ? expander : null,
               onWarning: (m) => process.stderr.write(`qkb: ${m}\n`),
             },
           );
+        try {
+          const results = await (useReranker ? rerankSlot(search) : search());
           // `matched_text` may internally carry searchBm25's control-char
           // match markers (issue #14 critical fix — bracket-sniffing broke
           // on markdown checklists/wikilinks; see bm25.ts's module
@@ -270,7 +395,7 @@ export function createMcpServer(ctx: QkbContext): McpServer {
       }),
     },
     async (args) => {
-      return withLock(() => {
+      return track(() => {
         try {
           const doc = getDocument(
             conn,
@@ -310,7 +435,7 @@ export function createMcpServer(ctx: QkbContext): McpServer {
         "fields with their descriptions and most common values, last ingestion time.",
     },
     async () => {
-      return withLock(() => {
+      return track(() => {
         const storage = new Storage(conn);
         const stats = storage.stats();
         const counts = new Map(storage.vaultCounts().map((c) => [c.vault, c.documents]));
@@ -363,7 +488,7 @@ export async function buildServer(cfg?: Config): Promise<McpServer> {
 }
 
 export interface ServeOptions {
-  /** Re-index on a timer while serving. */
+  /** Re-index on a timer, and soon after files change, while serving. */
   watch?: boolean;
   /** Seconds between re-index runs (default: config `watch.interval`). */
   interval?: number;
@@ -384,6 +509,7 @@ export function startServerWatch(ctx: QkbContext, intervalSec: number): Watcher 
     onError: (e) => {
       console.error(`qkb: re-index failed: ${e instanceof Error ? e.message : String(e)}`);
     },
+    onNotice: (message) => console.error(`qkb: ${message}`),
   });
   return {
     runNow: () => watcher.runNow(),
@@ -417,16 +543,33 @@ export async function runServer(opts: ServeOptions = {}): Promise<void> {
       if (closed) return;
       closed = true;
       await watcher?.stop();
-      // Let a tool call that is mid-flight finish with the connection and
+      // Let tool calls that are mid-flight finish with the connection and
       // provider before they are closed under it.
-      await ctx.withLock(() => undefined);
-      ctx.close();
+      await ctx.closeWhenIdle();
     }
   }
   serveStdio(() => createMcpServer(ctx), {
     transport: new Transport(),
     onerror: (e) => console.error(`qkb: MCP error: ${e.message}`),
   });
+}
+
+/** Loading the model holds the event loop for about a quarter second at a
+ * time, so the clients that connect as the server comes up go first. */
+export const WARM_UP_DELAY_MS = 1000;
+
+/** Load the embedding model in the background so the first search doesn't
+ * wait for it. HTTP only: that is one long-lived process for all clients,
+ * while a stdio server is spawned per client session, may never be searched,
+ * and would hold the model's memory for as long as the session is open.
+ * Skipped if the index was never embedded. */
+export async function warmUpModel(ctx: QkbContext): Promise<void> {
+  try {
+    if (new Storage(ctx.conn).storedEmbeddingConfig() === null) return;
+    await ctx.provider.warmUp?.();
+  } catch {
+    // Nobody is waiting yet: the first search meets the same error and reports it.
+  }
 }
 
 export interface HttpServeOptions extends ServeOptions {
@@ -446,6 +589,7 @@ export async function runHttpServer(opts: HttpServeOptions = {}): Promise<void> 
   });
   const watcher = opts.watch ? startServerWatch(ctx, opts.interval ?? ctx.cfg.watchInterval) : null;
   console.error(`qkb: MCP server listening on ${http.url}/mcp`);
+  const warmUp = setTimeout(() => void warmUpModel(ctx), WARM_UP_DELAY_MS);
 
   await new Promise<void>((resolve) => {
     const shutdown = (): void => {
@@ -456,8 +600,8 @@ export async function runHttpServer(opts: HttpServeOptions = {}): Promise<void> 
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
   });
+  clearTimeout(warmUp);
   await http.close();
   await watcher?.stop();
-  await ctx.withLock(() => undefined); // let an in-flight tool call finish
-  ctx.close();
+  await ctx.closeWhenIdle(); // lets in-flight tool calls finish
 }

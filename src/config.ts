@@ -13,6 +13,9 @@ export interface Config {
   embeddingModel: string;
   embeddingDim: number;
   ollamaHost: string;
+  /** How long Ollama keeps the model loaded after a request. Null: not sent,
+   * so the server's own setting (OLLAMA_KEEP_ALIVE) applies. */
+  ollamaKeepAlive: string | number | null;
   /** Base URL of a running `qkb mcp --http` that CLI and stdio MCP
    * searches ask for the query's vector instead of loading the model. Null = never ask. */
   serverUrl: string | null;
@@ -50,6 +53,9 @@ export interface Config {
   mcpAllowedOrigins: string[];
   /** Seconds between automatic re-index runs in watch mode. */
   watchInterval: number;
+  /** Watch mode also re-indexes soon after files change, not only on the
+   * timer. */
+  watchEvents: boolean;
   /** Rerank hybrid results with a cross-encoder (#37). Off by default. */
   rerankEnabled: boolean;
   rerankProvider: string;
@@ -220,6 +226,20 @@ function num(v: unknown, where: string): number {
   return n;
 }
 
+/** Ollama's `keep_alive`: a number of seconds, or a Go duration ("24h",
+ * "1h30m"); negative means forever. Ollama rejects a number in quotes, so one
+ * becomes a number here. Empty means unset. */
+function keepAlive(v: unknown, where: string): string | number | null {
+  const s = typeof v === "string" ? v.trim() : v;
+  if (s === "") return null;
+  const n = typeof s === "string" ? Number(s) : s;
+  if (typeof n === "number" && Number.isFinite(n)) return n;
+  if (typeof s === "string" && /^[-+]?((\d+\.?\d*|\.\d+)(ns|us|µs|ms|s|m|h))+$/.test(s)) return s;
+  throw new Error(
+    `config: ${where} must be a duration such as "30m" or "24h", a number of seconds, or -1 (forever); got ${JSON.stringify(v)}`,
+  );
+}
+
 // (section, key, Config property, caster)
 type FileEntry = [string, string, keyof Config, (val: unknown, where: string) => unknown];
 
@@ -231,6 +251,7 @@ const FILE_MAP: FileEntry[] = [
   ["embedding", "model", "embeddingModel", str],
   ["embedding", "dimension", "embeddingDim", num],
   ["embedding", "ollama_host", "ollamaHost", str],
+  ["embedding", "ollama_keep_alive", "ollamaKeepAlive", keepAlive],
   ["embedding", "server_url", "serverUrl", optStr],
   ["embedding", "doc_template", "embeddingDocTemplate", optStr],
   ["embedding", "query_template", "embeddingQueryTemplate", optStr],
@@ -249,6 +270,7 @@ const FILE_MAP: FileEntry[] = [
   ["mcp", "port", "mcpPort", num],
   ["mcp", "allowed_origins", "mcpAllowedOrigins", (v, w) => toList(v, w)],
   ["watch", "interval", "watchInterval", num],
+  ["watch", "events", "watchEvents", (v) => toBool(v)],
   ["rerank", "enabled", "rerankEnabled", (v) => toBool(v)],
   ["rerank", "provider", "rerankProvider", str],
   ["rerank", "gguf_repo", "rerankGgufRepo", str],
@@ -345,6 +367,7 @@ const ENV_MAP: EnvEntry[] = [
   ["QKB_EMBEDDING_MODEL", "embeddingModel", (v) => String(v)],
   ["QKB_EMBEDDING_DIM", "embeddingDim", (v) => Number(v)],
   ["QKB_OLLAMA_HOST", "ollamaHost", (v) => String(v)],
+  ["QKB_OLLAMA_KEEP_ALIVE", "ollamaKeepAlive", (v) => keepAlive(v, "QKB_OLLAMA_KEEP_ALIVE")],
   ["QKB_SERVER_URL", "serverUrl", (v) => (v ? String(v) : null)],
   ["QKB_EMBEDDING_DOC_TEMPLATE", "embeddingDocTemplate", (v) => (v ? String(v) : null)],
   ["QKB_EMBEDDING_QUERY_TEMPLATE", "embeddingQueryTemplate", (v) => (v ? String(v) : null)],
@@ -357,6 +380,7 @@ const ENV_MAP: EnvEntry[] = [
   ["QKB_MCP_PORT", "mcpPort", (v) => Number(v)],
   ["QKB_ALLOWED_ORIGINS", "mcpAllowedOrigins", (v) => toList(v)],
   ["QKB_WATCH_INTERVAL", "watchInterval", (v) => Number(v)],
+  ["QKB_WATCH_EVENTS", "watchEvents", (v) => toBool(v)],
   ["QKB_RERANK", "rerankEnabled", (v) => toBool(v)],
   ["QKB_RERANK_PROVIDER", "rerankProvider", (v) => String(v)],
   ["QKB_EXPANSION", "expansionEnabled", (v) => toBool(v)],
@@ -383,6 +407,7 @@ export function loadConfig(
     embeddingModel: "embeddinggemma-300M-Q8_0",
     embeddingDim: 768,
     ollamaHost: "http://localhost:11434",
+    ollamaKeepAlive: null,
     serverUrl: null,
     embeddingDocTemplate: null,
     embeddingQueryTemplate: null,
@@ -406,6 +431,7 @@ export function loadConfig(
     mcpPort: 8181,
     mcpAllowedOrigins: [],
     watchInterval: 300,
+    watchEvents: true,
     // Same local models QMD uses for reranking and query expansion.
     rerankEnabled: false,
     rerankProvider: "llama",

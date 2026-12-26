@@ -37,6 +37,21 @@ describe("embed/ollama", () => {
     });
   });
 
+  it("sends keep_alive only when it is set", async () => {
+    const bodies: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      bodies.push(init?.body as string);
+      return jsonResponse({ embeddings: [[0.1, 0.2, 0.3, 0.4]] });
+    };
+    for (const keepAlive of [undefined, null, "24h", -1, 0]) {
+      const p = new OllamaProvider("http://testserver", "m", 4, { fetchImpl, keepAlive });
+      await p.embedQuery("q");
+    }
+    const plain = '{"model":"m","input":["q"]}';
+    const kept = (v: string) => `{"model":"m","input":["q"],"keep_alive":${v}}`;
+    expect(bodies).toEqual([plain, plain, kept('"24h"'), kept("-1"), kept("0")]);
+  });
+
   it("lets explicit templates override the heuristic for a custom model tag", async () => {
     const seen: { body: unknown }[] = [];
     const fetchImpl: typeof fetch = async (_url, init) => {
