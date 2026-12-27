@@ -2,6 +2,15 @@ name: CI
 on:
   push: { branches: [main] }
   pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run. Every other run is on its own.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
@@ -9,9 +18,10 @@ jobs:
       matrix:
         node: ["20", "22"]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "${{ matrix.node }}"
           cache: npm
@@ -25,15 +35,16 @@ jobs:
     # fetch a better-sqlite3 build for the running Node instead of dying on a
     # NODE_MODULE_VERSION mismatch.
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
       - run: npm ci
       - run: npm run build
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
       - run: node --version
@@ -44,8 +55,9 @@ jobs:
     # Build-only: proves the service image still builds, seeds a config on
     # first start and answers /health. Nothing is pushed (release.yml does).
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: docker build -t qkb:ci .
       - name: Start it and wait for the first index pass
         run: |
