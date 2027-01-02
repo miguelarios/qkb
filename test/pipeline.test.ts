@@ -889,6 +889,29 @@ describe("ingest/pipeline (cooperative abort — options.signal)", () => {
     expect(n).toBe(1); // only the first batch's vector was actually written
     expect(new Storage(conn).pendingChunks().length).toBe(2); // rest resumable
   });
+
+  it("embedPending treats an embed() cut short by the abort as a stop, not a failure", async () => {
+    writeNote(vault, "a.md", ID1, { body: "alpha" });
+    writeNote(vault, "b.md", ID2, { body: "beta" });
+    await ingestVault(conn, cfg);
+
+    const controller = new AbortController();
+    class Remote extends FakeProvider {
+      calls = 0;
+      override async embed(texts: string[], signal?: AbortSignal): Promise<number[][]> {
+        if (++this.calls === 1) return super.embed(texts);
+        controller.abort();
+        signal?.throwIfAborted();
+        return [];
+      }
+    }
+    const n = await embedPending(conn, cfg, new Remote(DIM), {
+      batchSize: 1,
+      signal: controller.signal,
+    });
+    expect(n).toBe(1);
+    expect(new Storage(conn).pendingChunks().length).toBe(1);
+  });
 });
 
 // A server ingests on the event loop that answers its requests, so a pass has

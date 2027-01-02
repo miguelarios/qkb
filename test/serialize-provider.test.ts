@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import { FakeProvider } from "../src/embed/fake.js";
 import { LlamaProvider } from "../src/embed/llama.js";
@@ -192,10 +194,102 @@ describe("serializeProvider", () => {
       expect(plain.map((r) => r.length)).toEqual([32, 32, 32, 8, 5]);
       expect(wrapped).toEqual(plain);
 
-      // A query waits for the request in progress, not for the whole call.
+      // A query goes out next to the request in progress.
       wrapped.length = 0;
       await Promise.all([provider.embed(texts(64)), provider.embedQuery("x")]);
       expect(wrapped.map((r) => r.length)).toEqual([32, 1, 32]);
     }
+  });
+
+  describe("with a remote provider (concurrentQueries)", () => {
+    /** Document calls, and the query "stuck", never end until `release()`. */
+    class RemoteProvider extends RecordingProvider {
+      readonly concurrentQueries: boolean | undefined = true;
+      release: () => void = () => {};
+      private readonly stuck = new Promise<void>((r) => {
+        this.release = r;
+      });
+      activeDocs = 0;
+      maxActiveDocs = 0;
+      override async embed(texts: string[]): Promise<number[][]> {
+        this.maxActiveDocs = Math.max(this.maxActiveDocs, ++this.activeDocs);
+        await this.stuck;
+        this.activeDocs--;
+        return super.embed(texts);
+      }
+      override async embedQuery(query: string): Promise<number[]> {
+        if (query === "stuck") await this.stuck;
+        return super.embedQuery(query);
+      }
+    }
+
+    it("answers queries while a document call and another query are stuck", async () => {
+      const inner = new RemoteProvider(1);
+      const provider = serializeProvider(inner);
+      const docs = provider.embed(["a", "b"]);
+      const stuck = provider.embedQuery("stuck");
+      expect(await provider.embedQuery("x")).toEqual(await new FakeProvider(8).embedQuery("x"));
+      expect(inner.calls).toEqual(["q:x"]);
+      inner.release();
+      await Promise.all([docs, stuck]);
+    });
+
+    it("still runs document calls one at a time", async () => {
+      const inner = new RemoteProvider(1);
+      const provider = serializeProvider(inner);
+      const docs = Promise.all([provider.embed(["a", "b"]), provider.embed(["c"])]);
+      inner.release();
+      await docs;
+      expect(inner.maxActiveDocs).toBe(1);
+    });
+
+    it("keeps queries queued for a provider that does not allow it", async () => {
+      class LocalProvider extends RemoteProvider {
+        override readonly concurrentQueries = undefined;
+      }
+      const inner = new LocalProvider(1);
+      const provider = serializeProvider(inner);
+      const docs = provider.embed(["a", "b"]);
+      const query = provider.embedQuery("x");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(inner.calls).toEqual([]);
+      inner.release();
+      await Promise.all([docs, query]);
+      expect(inner.calls).toEqual(["d:a", "q:x", "d:b"]);
+      expect(inner.maxActive).toBe(1);
+    });
+
+    it.each(["stall", "503"])("searches during a document request that hits a %s", async (mode) => {
+      let sawDocument = () => {};
+      const documentArrived = new Promise<void>((r) => {
+        sawDocument = r;
+      });
+      const server = createServer(async (req, res) => {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        if (body.includes("some note")) {
+          // A 503 leaves qkb in the 30 s pause before its retry.
+          if (mode === "503") res.writeHead(503, { "retry-after": "30" }).end();
+          sawDocument();
+          return;
+        }
+        res.end(JSON.stringify({ embeddings: [[1]] }));
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      try {
+        const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        const provider = serializeProvider(new OllamaProvider(url, "m", 1));
+        const stop = new AbortController();
+        const docs = provider.embed(["some note"], stop.signal).catch((e: Error) => e.message);
+        await documentArrived;
+        expect(await provider.embedQuery("x")).toEqual([1]);
+        // Shutting down does not wait for the document request either.
+        stop.abort();
+        expect(await docs).toContain("Ollama embed failed (stopped)");
+      } finally {
+        server.closeAllConnections();
+        await new Promise((r) => server.close(r));
+      }
+    });
   });
 });

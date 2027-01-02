@@ -643,7 +643,16 @@ export async function embedPending(
       }
     }
     const batch = pending.slice(start, start + batchSize);
-    const vectors = await provider.embed(batch.map(([, text]) => text));
+    let vectors: number[][];
+    try {
+      vectors = await provider.embed(
+        batch.map(([, text]) => text),
+        signal,
+      );
+    } catch (e) {
+      if (signal?.aborted) break; // cut short by the abort, not a failure
+      throw e;
+    }
     written += storage.writeVectors(
       batch.map(([cid, text], i) => [cid, text, vectors[i] as number[]]),
     );

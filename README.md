@@ -125,6 +125,12 @@ embedding:
   openai_base_url: https://api.openai.com  # or a local/compatible endpoint
 ```
 
+With `ollama` and `openai`, a server that stops answering fails a search after
+`query_timeout` (120 s) and a batch of documents after `doc_timeout` (300 s).
+Dropped connections and HTTP 429, 502, 503 and 504 are retried within those
+limits. Under `qkb mcp --watch`, searches do not wait for document batches,
+so a failing batch never holds one up.
+
 The OpenAI API key is read from the `QKB_OPENAI_API_KEY` environment
 variable only — it's never stored in `config.yaml`.
 
@@ -195,6 +201,9 @@ embedding:
   model_cache_dir: ~/.cache/qkb/models
   openai_base_url: ""                                  # optional override (empty = unset)
   server_url: ""                                       # running `qkb mcp --http` to borrow the model from (empty = unset)
+  query_timeout: 120                                   # ollama/openai: seconds for one query, retries included (max 300)
+  doc_timeout: 300                                     # ollama/openai: seconds for one batch of 32 chunks, retries included (max 300)
+  retries: 4                                           # ollama/openai: retries on a dropped connection or HTTP 429/502/503/504 (a query: at most 2)
   # doc_template / query_template: optional explicit "{t}"-placeholder prompt
   # templates, overriding the per-model default asymmetric prefixing.
 
@@ -283,6 +292,9 @@ Only the keys below have a `QKB_*` environment-variable override — `chunking`,
 | `embedding.ollama_keep_alive` | `QKB_OLLAMA_KEEP_ALIVE` |
 | `embedding.doc_template` | `QKB_EMBEDDING_DOC_TEMPLATE` |
 | `embedding.query_template` | `QKB_EMBEDDING_QUERY_TEMPLATE` |
+| `embedding.query_timeout` | `QKB_EMBEDDING_QUERY_TIMEOUT` |
+| `embedding.doc_timeout` | `QKB_EMBEDDING_DOC_TIMEOUT` |
+| `embedding.retries` | `QKB_EMBEDDING_RETRIES` |
 | `embedding.local_gguf_repo` | `QKB_LOCAL_GGUF_REPO` |
 | `embedding.local_gguf_file` | `QKB_LOCAL_GGUF_FILE` |
 | `embedding.model_cache_dir` | `QKB_MODEL_CACHE_DIR` |

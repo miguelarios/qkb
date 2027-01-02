@@ -94,7 +94,7 @@ async function handleEmbed(
   const embedding = embeddingIdentity(ctx.cfg, ctx.provider);
   const same = Object.entries(embedding).every(([k, v]) => theirs[k] === v);
   const query = body.query;
-  // The provider runs one call at a time itself, so this needs no ctx.withLock
+  // The provider runs one call at a time itself where it must, so this needs no ctx.withLock
   // (it touches no index) and does not wait for a running search. Queries wait
   // for each other here, so that one whose client gave up is never embedded.
   const vector = same

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../../src/config.js";
 import { loadConfig } from "../../src/config.js";
 import { FakeProvider } from "../../src/embed/fake.js";
@@ -95,5 +95,28 @@ describe("embed/provider getProvider dispatch", () => {
     const provider = await getProvider(cfg);
     expect(provider).toBeInstanceOf(OpenAIProvider);
     expect(provider.modelName).toBe("text-embedding-3-small");
+  });
+
+  it.each(["ollama", "openai"])("threads time limits and retries through to %s", async (name) => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      return calls === 1 ? new Response("{}", { status: 503 }) : new Promise(() => {});
+    });
+    try {
+      const provider = await getProvider(
+        baseConfig({
+          QKB_EMBEDDING_PROVIDER: name,
+          QKB_EMBEDDING_QUERY_TIMEOUT: "0.02",
+          QKB_EMBEDDING_DOC_TIMEOUT: "0.03",
+          QKB_EMBEDDING_RETRIES: "0",
+        }),
+      );
+      await expect(provider.embed(["doc"])).rejects.toThrow(/HTTP 503\)/);
+      await expect(provider.embed(["doc"])).rejects.toThrow(/timed out after 0.03 s/);
+      await expect(provider.embedQuery("q")).rejects.toThrow(/timed out after 0.02 s/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
