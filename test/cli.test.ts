@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import Database from "better-sqlite3";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   EMBED_ABORT_MESSAGE,
   INGEST_ABORT_MESSAGE,
@@ -88,10 +88,6 @@ describe("qkb --version", () => {
 // comment for the fix; this whole test file would not have caught that bug
 // if it drove `createProgram()` in-process instead of a subprocess.
 describe("qkb CLI (subprocess)", () => {
-  beforeAll(() => {
-    execFileSync("npm", ["run", "build"], { cwd: repoRoot, stdio: "inherit" });
-  }, 60_000);
-
   let tmpDir: string;
   let vault: string;
   let env: Record<string, string>;
