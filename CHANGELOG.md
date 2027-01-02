@@ -1,7 +1,7 @@
 # Changelog
 
 Release PRs (`chore(release): X.Y.Z`) add a section here; the release
-workflow uses it as the GitHub Release notes.
+workflow uses it as the GitHub Release notes and refuses to publish without it.
 
 ## 0.9.0 (2026-11-11)
 

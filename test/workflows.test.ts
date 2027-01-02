@@ -5,8 +5,8 @@ import { describe, expect, it } from "vitest";
 
 // Cheap, offline substitute for `actionlint`: every workflow file must at
 // least be syntactically valid YAML with a `jobs` map, and the release safety
-// invariants (npm publishes only when a merged version bump or a v* tag says
-// so, via OIDC; CI never `npm publish`es; no Python/PyPI workflow comes back
+// invariants (npm publishes only when the version on main has no tag yet, via
+// OIDC; the tag comes last; CI never `npm publish`es; no Python/PyPI workflow comes back
 // now that the repo is TypeScript-only) must hold structurally, not just by
 // convention.
 
@@ -69,40 +69,47 @@ describe("ci.yml", () => {
 describe("release.yml", () => {
   const doc = loadWorkflow("release.yml");
   const jobs = doc.jobs as Record<string, Record<string, unknown>>;
-  const steps = (jobs.release?.steps ?? []) as Record<string, unknown>[];
-  const plan = String(steps.find((s) => s.id === "plan")?.run ?? "");
+  const steps = (job: string) => (jobs[job]?.steps ?? []) as Record<string, unknown>[];
+  const script = (job: string) =>
+    steps(job)
+      .map((s) => String(s.run ?? ""))
+      .join("\n");
 
-  it("runs on pushes to main (release on merge) and v* tags (manual fallback), never on pull_request", () => {
+  it("runs on pushes to main (release on merge) and by hand, never on tags or pull_request", () => {
     const on = doc.on as Record<string, unknown>;
-    expect(on.pull_request).toBeUndefined();
-    expect(on.pull_request_target).toBeUndefined();
-    const push = on.push as Record<string, unknown>;
-    expect(push.branches).toEqual(["main"]);
-    expect(push.tags).toEqual(["v*"]);
+    expect(Object.keys(on).sort()).toEqual(["push", "workflow_dispatch"]);
+    expect(on.push).toEqual({ branches: ["main"] });
+    // A manual run can pick any branch; only main may release.
+    expect(jobs.plan?.if).toBe("github.ref == 'refs/heads/main'");
   });
 
-  it("publishes only when package.json's version changed (or a matching v* tag was pushed)", () => {
+  it("publishes only when the version has no tag yet and has a CHANGELOG section", () => {
     // A plain push to main must never publish — only merging a version bump
-    // (owner-only) or pushing a tag does.
-    expect(plan).toMatch(/OLD" = "\$VERSION"/);
-    expect(plan).toMatch(/release=false/);
-    expect(plan).toMatch(/Refusing to publish: tag/);
-    const gated = steps.filter((s) => s.run !== undefined && s.id !== "plan");
-    for (const s of gated) {
-      expect(String(s.if ?? "")).toMatch(/steps\.plan\.outputs\.release == 'true'/);
-    }
-    const publish = steps.find((s) => s.name === "Publish");
-    expect(String(publish?.if ?? "")).toMatch(/steps\.exists\.outputs\.already == 'false'/);
+    // (owner-only) does.
+    expect(script("plan")).toMatch(/RELEASE=false\n.*refs\/tags\/v\$VERSION/);
+    expect(script("plan")).toMatch(/::error::CHANGELOG\.md has no/);
+    expect(script("plan")).not.toMatch(/npm publish/);
+    expect(jobs.npm?.needs).toBe("plan");
+    expect(jobs.npm?.if).toBe("needs.plan.outputs.release == 'true'");
+    const publish = steps("npm").find((s) => s.name === "Publish");
+    expect(publish?.if).toBe("needs.plan.outputs.on-npm == 'false'");
   });
 
-  it("tags only after npm serves the version", () => {
-    const tag = String(steps.find((s) => s.name === "Tag and GitHub Release")?.run ?? "");
-    expect(tag.indexOf("npm view")).toBeGreaterThan(-1);
-    expect(tag.indexOf("npm view")).toBeLessThan(tag.indexOf("git push origin"));
+  it("tags last, after npm serves the version and the image is pushed", () => {
+    const names = steps("npm").map((s) => s.name);
+    expect(names.indexOf("Wait until npm serves the version")).toBeGreaterThan(
+      names.indexOf("Publish"),
+    );
+    expect(jobs.image?.needs).toEqual(["plan", "npm"]);
+    expect(jobs.tag?.needs).toEqual(["plan", "npm", "image"]);
+    expect(script("tag")).toMatch(/git push origin/);
+    // An `if` with always()/!cancelled() would let these run after a failure.
+    expect(jobs.image?.if).toBeUndefined();
+    expect(jobs.tag?.if).toBeUndefined();
   });
 
   it("requests OIDC id-token permission for npm trusted publishing", () => {
-    const perms = jobs.release?.permissions as Record<string, string> | undefined;
+    const perms = jobs.npm?.permissions as Record<string, string> | undefined;
     expect(perms?.["id-token"]).toBe("write");
   });
 

@@ -701,16 +701,29 @@ Release on merge. A release is a PR titled **`chore(release): X.Y.Z`** that
 bumps the version (`npm version X.Y.Z --no-git-tag-version` updates
 `package.json` and `package-lock.json`) and adds a `## X.Y.Z (YYYY-MM-DD)`
 section to `CHANGELOG.md`. When it merges, `.github/workflows/release.yml`
-sees the version change on `main`, runs the checks, publishes to npm
-(trusted publishing, with provenance), waits until npm serves the version,
-then creates the `vX.Y.Z` tag and a GitHub Release whose notes are that
-CHANGELOG section. No local tag push needed. Pushing a matching `v*` tag
-by hand still works as a fallback. The same run then builds the container
-image from that tag and pushes `ghcr.io/miguelarios/qkb:X.Y.Z`, `:X.Y` and
-`:latest` (`.github/workflows/docker-publish.yml`; run that workflow by hand
-to push an `:edge` image from a branch, or with a version to rebuild that
-release's image). A new package on ghcr.io starts private: make it public
-once under the package's settings.
+sees that the version on `main` has no `vX.Y.Z` tag yet and, in this order:
+
+1. checks that `CHANGELOG.md` has a section for the version, and stops if not;
+2. runs the checks, publishes to npm (trusted publishing, with provenance) and
+   waits until npm serves the version;
+3. builds the container image from the same commit and pushes
+   `ghcr.io/miguelarios/qkb:X.Y.Z`, `:X.Y` and `:latest`
+   (`.github/workflows/docker-publish.yml`);
+4. creates the `vX.Y.Z` tag and a GitHub Release whose notes are that CHANGELOG
+   section.
+
+Never push a `v*` tag by hand: a tag means the version shipped. If a release
+fails partway, run `release.yml` by hand on `main` (Actions → "Release (npm)" →
+Run workflow); it skips what is already published and finishes the rest. That
+only finishes the version `main` has now: once a newer one has merged, use
+"Re-run failed jobs" on the original run.
+
+A prerelease (`X.Y.Z-rc.1`) goes to npm's `next` tag, gets only its exact image
+tag, and is marked as a prerelease on GitHub.
+
+To push an `:edge` image from a branch, run `docker-publish.yml` by hand. A
+new package on ghcr.io starts private: make it public once under the package's
+settings.
 
 After a release, bump `Formula/qkb.rb` to the new tarball and checksum (see the
 comment at the top of that file).
