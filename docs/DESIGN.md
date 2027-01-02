@@ -436,16 +436,17 @@ The embedding layer supports multiple backends. The choice of provider and model
 ```ts
 // src/embed/types.ts
 interface EmbeddingProvider {
-  embed(texts: string[]): Promise<number[][]>;
+  embed(texts: string[], signal?: AbortSignal): Promise<number[][]>; // signal: cancels a remote request
   embedQuery(query: string): Promise<number[]>;
   readonly dimension: number;
   readonly modelName: string;
   readonly batchSize?: number; // texts per request / inference call
+  readonly concurrentQueries?: boolean; // embedQuery() may overlap other calls (remote servers)
   close?(): void;
 }
 ```
 
-The MCP server runs one provider call at a time. While `--watch` works through a backlog, a search's query goes ahead of waiting documents, which are embedded in slices of `batchSize` (`llama`: 1; `ollama`, `openai`: 32), so each query embedding waits for at most the slice in progress plus any queries before it (a search with query expansion embeds several). After 8 queries in a row, waiting documents get one slice, so constant searching slows the backlog but never stops it. Queries to `ollama` and `openai` do not queue: they go out at once, next to a document request in progress, so a stalled or retried document batch never holds up a search.
+The MCP server runs one provider call at a time. While `--watch` works through a backlog, a search's query goes ahead of waiting documents, which are embedded in slices of `batchSize` (`llama`: 1; `ollama`, `openai`: 32), so each query embedding waits for at most the slice in progress plus any queries before it (a search with query expansion embeds several). After 8 queries in a row, waiting documents get one slice, so constant searching slows the backlog but never stops it. Queries to `ollama` and `openai` do not queue: they go out at once, next to a document request in progress, so qkb itself never makes a search wait for a stalled or retried document batch. The embedding server still may: one that handles a single request at a time finishes its current batch first, and that wait counts against `query_timeout`.
 
 | Provider (`embedding.provider`) | Class | Notes |
 |---|---|---|

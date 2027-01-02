@@ -128,8 +128,10 @@ embedding:
 With `ollama` and `openai`, a server that stops answering fails a search after
 `query_timeout` (120 s) and a batch of documents after `doc_timeout` (300 s).
 Dropped connections and HTTP 429, 502, 503 and 504 are retried within those
-limits. Under `qkb mcp --watch`, searches do not wait for document batches,
-so a failing batch never holds one up.
+limits. Under `qkb mcp --watch`, qkb does not hold a search back while a
+document batch runs or is retried. A server that handles one request at a time
+may still finish its current batch first, and that wait counts against
+`query_timeout`: raise it (up to 300) if batches take minutes.
 
 The OpenAI API key is read from the `QKB_OPENAI_API_KEY` environment
 variable only — it's never stored in `config.yaml`.
