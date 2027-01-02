@@ -1,8 +1,8 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { discoverVaults, parseVaultArg, starterConfig } from "../src/cli/init.js";
 import { configuredVaults, loadConfig } from "../src/config.js";
 
@@ -11,10 +11,6 @@ const distCli = join(repoRoot, "dist", "cli.js");
 
 describe("qkb init", () => {
   let tmp: string;
-
-  beforeAll(() => {
-    execFileSync("npm", ["run", "build"], { cwd: repoRoot, stdio: "inherit" });
-  }, 60_000);
 
   beforeEach(() => {
     tmp = mkdtempSync(join(tmpdir(), "qkb-init-"));

@@ -8,6 +8,7 @@ const runIntegration = process.env.QKB_INTEGRATION === "1";
 export default defineConfig({
   test: {
     include: ["test/**/*.test.ts"],
+    globalSetup: ["test/helpers/build-dist.ts"],
     exclude: [
       "**/node_modules/**",
       "**/dist/**",
