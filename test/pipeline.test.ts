@@ -12,6 +12,7 @@ import { FakeProvider } from "../src/embed/fake.js";
 import { OllamaProvider } from "../src/embed/ollama.js";
 import type { EmbeddingProvider } from "../src/embed/types.js";
 import { embedPending, ingestVault } from "../src/ingest/pipeline.js";
+import { serializeProvider } from "../src/server/mcp.js";
 
 // Ports the STRUCTURAL cases of legacy/python/tests/test_pipeline.py — the
 // provider=None path of ingest_vault (chunks stored without vectors). The
@@ -914,9 +915,14 @@ describe("ingest/pipeline (cooperative abort — options.signal)", () => {
     expect(new Storage(conn).pendingChunks().length).toBe(1);
   });
 
-  it.each(["aborted", "failed"])(
-    "embedPending keeps every finished request to a remote server when the next is %s",
-    async (how) => {
+  it.each([
+    ["aborted", "called directly", (p: EmbeddingProvider) => p],
+    ["failed", "called directly", (p: EmbeddingProvider) => p],
+    ["aborted", "shared by the MCP server", serializeProvider],
+    ["failed", "shared by the MCP server", serializeProvider],
+  ])(
+    "embedPending keeps every finished request to a remote server when the next is %s (%s)",
+    async (how, _use, wrap) => {
       for (let i = 0; i < 70; i++) {
         const id = `f47ac10b-58cc-4372-a567-0e02b2c3d4${String(i).padStart(2, "0")}`;
         writeNote(vault, `n${i}.md`, id, { body: `note ${i}` });
@@ -933,7 +939,7 @@ describe("ingest/pipeline (cooperative abort — options.signal)", () => {
         if (how === "aborted") controller.abort();
         return new Response("{}", { status: 400 });
       };
-      const provider = new OllamaProvider("http://testserver", "m", DIM, { fetchImpl });
+      const provider = wrap(new OllamaProvider("http://testserver", "m", DIM, { fetchImpl }));
       const run = embedPending(conn, cfg, provider, { signal: controller.signal });
       if (how === "aborted") expect(await run).toBe(32);
       else await expect(run).rejects.toThrow("HTTP 400");

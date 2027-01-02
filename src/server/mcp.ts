@@ -168,6 +168,7 @@ export function serializeProvider(provider: EmbeddingProvider): EmbeddingProvide
     get modelName() {
       return provider.modelName;
     },
+    batchSize: provider.batchSize,
     concurrentQueries: provider.concurrentQueries,
     async embed(texts, signal) {
       const size = provider.batchSize || texts.length;
