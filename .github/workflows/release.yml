@@ -1,14 +1,17 @@
-# Release on merge, same design as pim-agents: merging a
-# `chore(release): X.Y.Z` PR (it bumps package.json/package-lock.json and adds
-# a CHANGELOG section) IS the release. On every push to main this workflow
-# checks whether package.json's version changed; if so it publishes to npm,
-# waits until npm serves the version, and only then writes the vX.Y.Z tag and
-# GitHub Release as the record. No local git client or tag push is needed,
-# so a cloud/web session can take a release all the way to "PR opened".
+# Release on merge: merging a `chore(release): X.Y.Z` PR (it bumps
+# package.json/package-lock.json and adds a CHANGELOG section) IS the release.
+# On every push to main this workflow checks whether package.json's version has
+# a vX.Y.Z tag; if not it publishes to npm, pushes the container image, and
+# only then writes the tag and GitHub Release as the record. No local git
+# client or tag push is needed, so a cloud/web session can take a release all
+# the way to "PR opened". The rules are "Releases" in
+# https://github.com/miguelarios/.github/blob/main/CONTRIBUTING.md
 #
-# A hand-pushed v* tag still publishes (fallback). Tags this workflow creates
-# with GITHUB_TOKEN don't re-trigger it (GitHub suppresses token-authored
-# events), so the record-keeping tag can't cause a second publish.
+# If a release fails partway, run this workflow by hand on main (Actions →
+# "Release (npm)" → Run workflow): it skips what is already published and
+# finishes the rest. The next push to main does the same while the tag is missing.
+# Both only finish the version main has now: once a newer one has merged, use
+# "Re-run failed jobs" on the original run.
 #
 # Publishing uses npm **Trusted Publishing/OIDC**, which is bound to this
 # workflow's file name (release.yml) — keep the publish step in this file.
@@ -19,65 +22,107 @@ name: Release (npm)
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+  workflow_dispatch:
 permissions:
   contents: read
+# One release at a time, never cancelled midway. A waiting run can still be
+# replaced by a newer one, which finds the tag missing and does the release
+# instead, as long as the version on main is still the same.
 concurrency:
   group: release
   cancel-in-progress: false
 jobs:
-  release:
+  # When there is nothing to release, `npm` is skipped, and with it the jobs
+  # that need it. The same goes for a manual run on any branch but main.
+  plan:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      id-token: write # npm trusted publishing (OIDC) + provenance attestation
-      contents: write # push the tag, create the GitHub Release
+    timeout-minutes: 10
     outputs:
-      release: ${{ steps.plan.outputs.release }}
-      version: ${{ steps.plan.outputs.version }}
+      release: ${{ steps.check.outputs.release }}
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.details.outputs.prerelease }}
+      notes: ${{ steps.details.outputs.notes }}
+      on-npm: ${{ steps.details.outputs.on-npm }}
+      sha: ${{ steps.details.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # history + tags, to diff versions and check existing tags
+          fetch-depth: 0 # all tags, to see whether this version has one
 
-      - name: Decide what to release
-        id: plan
+      - name: Is there anything to release?
+        id: check
         env:
-          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           VERSION=$(jq -r .version package.json)
+          RELEASE=false
+          if ! git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            RELEASE=true
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            # Tagged but without a published GitHub Release: finish that run.
+            PUBLISHED=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq '.[] | select(.draft | not) | .tag_name')
+            grep -qxF "v$VERSION" <<<"$PUBLISHED" || RELEASE=true
+          fi
+          echo "::notice::v$VERSION: release=$RELEASE"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            # Manual fallback: the tag must name exactly what package.json says.
-            if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
-              echo "::error::Refusing to publish: tag $GITHUB_REF_NAME but package.json is $VERSION"
-              exit 1
-            fi
-            echo "release=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # github.event.before spans the whole push, so a push that bumps and
-          # then fixes is still compared against the right baseline.
-          BASE="$BEFORE"
-          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
-             || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            BASE="HEAD^"
-          fi
-          OLD=$(git show "${BASE}:package.json" | jq -r .version)
-          if [ "$OLD" = "$VERSION" ]; then
-            echo "No version change ($VERSION) — nothing to release."
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          elif git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
-            echo "::notice::v$VERSION is already tagged — skipping"
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "release: $OLD -> $VERSION"
-            echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Notes, npm state and commit
+        id: details
+        if: steps.check.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Release notes: this version's CHANGELOG section (`## X.Y.Z …`).
+          NOTES=$(awk -v ver="$VERSION" '/^## / { f = ($2 == ver); next } f' CHANGELOG.md)
+          if [ -z "${NOTES//[[:space:]]/}" ]; then
+            echo "::error::CHANGELOG.md has no '## $VERSION' section, or it is empty. Nothing was published."
+            exit 1
           fi
 
+          PRERELEASE=false
+          if [[ "$VERSION" == *-* ]]; then PRERELEASE=true; fi
+
+          # Which commit this version is: the one npm recorded if it is already
+          # published, so the image and tag match the package; else an existing
+          # tag's; else the one just merged.
+          NPM=$(curl -fsS --retry 3 "https://registry.npmjs.org/@miguelarios%2fqkb" |
+            jq --arg v "$VERSION" '.versions[$v]')
+          ON_NPM=$(jq 'type == "object"' <<<"$NPM")
+          SHA=$(jq -r '.gitHead? // empty' <<<"$NPM")
+          if [ -z "$SHA" ]; then
+            SHA=$(git rev-parse -q --verify "refs/tags/v$VERSION^{commit}" || echo "$GITHUB_SHA")
+          fi
+
+          {
+            echo "prerelease=$PRERELEASE"
+            echo "on-npm=$ON_NPM"
+            echo "sha=$SHA"
+            echo "notes<<END_OF_NOTES_$GITHUB_RUN_ID"
+            echo "$NOTES"
+            echo "END_OF_NOTES_$GITHUB_RUN_ID"
+          } >> "$GITHUB_OUTPUT"
+
+  # Does nothing but confirm the version when it is already on npm.
+  npm:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC) + provenance attestation
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: steps.plan.outputs.release == 'true'
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
@@ -85,82 +130,94 @@ jobs:
       # Trusted Publishing needs a recent npm CLI (>=11.5.1); the version
       # bundled with setup-node's Node build can lag behind, so pin explicitly
       # rather than trust whatever ships with the runner image.
-      - if: steps.plan.outputs.release == 'true'
+      - if: needs.plan.outputs.on-npm == 'false'
         run: npm install -g npm@latest
-      - if: steps.plan.outputs.release == 'true'
+      - if: needs.plan.outputs.on-npm == 'false'
         run: npm ci
-      - if: steps.plan.outputs.release == 'true'
+      - if: needs.plan.outputs.on-npm == 'false'
         run: npm test
-      - if: steps.plan.outputs.release == 'true'
+      - if: needs.plan.outputs.on-npm == 'false'
         run: npx tsc --noEmit
-      - if: steps.plan.outputs.release == 'true'
+      - if: needs.plan.outputs.on-npm == 'false'
         run: npx biome check .
-      - if: steps.plan.outputs.release == 'true'
+      - if: needs.plan.outputs.on-npm == 'false'
         run: npm run build
-      - if: steps.plan.outputs.release == 'true'
-        run: npm pack
-
-      # Makes a re-run safe after a partial failure: publishing is the one
-      # step that can't be repeated, so skip it if this version already landed.
-      - name: Check npm for this version
-        id: exists
-        if: steps.plan.outputs.release == 'true'
-        env:
-          VERSION: ${{ steps.plan.outputs.version }}
-        run: |
-          if npm view --prefer-online "@miguelarios/qkb@${VERSION}" version >/dev/null 2>&1; then
-            echo "already=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::@miguelarios/qkb@${VERSION} is already on npm — skipping publish"
-          else
-            echo "already=false" >> "$GITHUB_OUTPUT"
-          fi
 
       # No `NODE_AUTH_TOKEN`/`NPM_TOKEN` env here — Trusted Publishing
       # authenticates via the `id-token: write` OIDC token above, not a
       # secret. `--provenance` attaches a Sigstore-signed build attestation.
+      # npm is asked again first because "Re-run failed jobs" keeps the plan
+      # job's old answer, and publishing is the one step that can't be repeated.
       - name: Publish
-        if: steps.plan.outputs.release == 'true' && steps.exists.outputs.already == 'false'
-        run: npm publish --provenance --access public
-
-      - name: Tag and GitHub Release
-        if: steps.plan.outputs.release == 'true'
+        if: needs.plan.outputs.on-npm == 'false'
         env:
-          VERSION: ${{ steps.plan.outputs.version }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+        run: |
+          if NPM_SHA=$(npm view --prefer-online "@miguelarios/qkb@${VERSION}" gitHead 2>/dev/null); then
+            # The image and tag must come from the commit that npm has.
+            if [ "$NPM_SHA" != "$SHA" ]; then
+              echo "::error::@miguelarios/qkb@${VERSION} is already on npm from commit ${NPM_SHA:-unknown}, not $SHA. Run the workflow again."
+              exit 1
+            fi
+            echo "::notice::@miguelarios/qkb@${VERSION} is already on npm — skipping publish"
+          elif [ "$PRERELEASE" = "true" ]; then
+            npm publish --provenance --access public --tag next
+          else
+            # No `--tag latest`: naming it turns off npm's refusal to move `latest` to an older version.
+            npm publish --provenance --access public
+          fi
+
+      # npm is the source of truth for whether this shipped, and its own
+      # output warns a new version "may take a few minutes to become
+      # available" (pim-agents has seen 7+ minutes). Wait up to 20m.
+      - name: Wait until npm serves the version
+        run: |
+          for _ in $(seq 1 120); do
+            if npm view --prefer-online "@miguelarios/qkb@${VERSION}" version >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::@miguelarios/qkb@${VERSION} did not appear on npm within 20m"
+          exit 1
+
+  # The container image for the same version, built from the released commit
+  # (its tag does not exist yet).
+  image:
+    needs: [plan, npm]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      ref: ${{ needs.plan.outputs.sha }}
+
+  # Last, so that a tag always means the version shipped. Each step is skipped
+  # if already done, so a re-run resumes.
+  tag:
+    needs: [plan, npm, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the tag, create the GitHub Release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 0 # all tags
+      - name: Tag and GitHub Release
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          NOTES: ${{ needs.plan.outputs.notes }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
 
-          # npm is the source of truth for whether this shipped, and its own
-          # output warns a new version "may take a few minutes to become
-          # available" (pim-agents has seen 7+ minutes). Wait up to 20m.
-          SEEN=0
-          for _ in $(seq 1 120); do
-            if npm view --prefer-online "@miguelarios/qkb@${VERSION}" version >/dev/null 2>&1; then
-              SEEN=1
-              break
-            fi
-            sleep 10
-          done
-          if [ "$SEEN" -eq 0 ]; then
-            echo "::error::@miguelarios/qkb@${VERSION} did not appear on npm within 20m — not tagging $TAG"
-            exit 1
-          fi
-
-          # Release notes: this version's CHANGELOG section (`## X.Y.Z …`).
-          VER_RE=$(printf '%s' "$VERSION" | sed 's/[.[\*^$()+?{|]/\\&/g')
-          NOTES="$(mktemp)"
-          if [ -f CHANGELOG.md ]; then
-            awk -v ver="$VER_RE" '
-              $0 ~ "^## " ver "([ (]|$)" { f = 1; next }
-              /^## / { f = 0 }
-              f
-            ' CHANGELOG.md > "$NOTES"
-          fi
-          [ -s "$NOTES" ] || echo "See CHANGELOG.md" > "$NOTES"
-
-          # Each step is skipped if already done, so a re-run resumes.
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             echo "::notice::$TAG is already pushed"
           else
             git config user.name "github-actions[bot]"
@@ -168,24 +225,23 @@ jobs:
             git tag -a "$TAG" -m "$VERSION"
             git push origin "$TAG"
           fi
+
+          # "Latest" is the highest full release, never a prerelease or an
+          # older version finished late.
+          LATEST=false
+          HIGHEST=$(git tag -l 'v*' | sed '/-/d' | sort -V | tail -n 1)
+          if [ "$HIGHEST" = "$TAG" ]; then LATEST=true; fi
+
+          # Attach exactly what npm serves.
+          npm pack "@miguelarios/qkb@${VERSION}"
+
+          # A release that exists here is a draft left by a failed run.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" ./*.tgz --clobber
+            gh release edit "$TAG" --draft=false --title "$TAG" --notes "$NOTES" \
+              --prerelease="$PRERELEASE" --latest="$LATEST"
           else
-            gh release create "$TAG" ./*.tgz --title "$TAG" --notes-file "$NOTES"
+            gh release create "$TAG" ./*.tgz --verify-tag --title "$TAG" --notes "$NOTES" \
+              --prerelease="$PRERELEASE" --latest="$LATEST"
           fi
           echo "::notice::Released $TAG"
-
-  # The container image for the same version, built from the tag the job
-  # above just pushed: ghcr.io/miguelarios/qkb:X.Y.Z, :X.Y and :latest.
-  # If this job fails, the npm release above has still happened. Use "Re-run
-  # failed jobs", or run "Publish image (GHCR)" by hand with the version:
-  # "Re-run all jobs" finds the tag already pushed and skips the image.
-  image:
-    needs: release
-    if: needs.release.outputs.release == 'true'
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/docker-publish.yml
-    with:
-      version: ${{ needs.release.outputs.version }}

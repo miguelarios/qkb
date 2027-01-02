@@ -743,7 +743,7 @@ qkb/
 ├── .github/
 │   └── workflows/
 │       ├── ci.yml              # tests + biome + tsc + build (Node 20/22), docker build + smoke run
-│       ├── release.yml         # release on merge: npm trusted publishing, tag, GitHub Release, image
+│       ├── release.yml         # release on merge: npm trusted publishing, image, tag, GitHub Release
 │       ├── docker-publish.yml  # multi-arch image to ghcr.io (called by release.yml, or by hand for :edge)
 │       ├── gitleaks.yml        # secret scan
 │       └── claude-code-review.yml
@@ -933,15 +933,14 @@ Unit tests never require a model or network: they use the `fake` provider. Tests
 
 ### Release workflow (`.github/workflows/release.yml`)
 
-Release on merge. A release is a PR titled `chore(release): X.Y.Z` that bumps `package.json` / `package-lock.json` and adds the CHANGELOG section. On every push to `main` the workflow checks whether `package.json`'s version changed; if so it:
+Release on merge. A release is a PR titled `chore(release): X.Y.Z` that bumps `package.json` / `package-lock.json` and adds the CHANGELOG section. On every push to `main` the workflow checks whether `package.json`'s version has a `vX.Y.Z` tag; if not it:
 
-1. Runs the checks and builds (`npm ci`, test, tsc, biome, build, `npm pack`).
-2. Publishes to npm via **trusted publishing** (OIDC) with provenance — no npm token is stored in the repo. Skipped if that version is already on npm, so re-runs are safe.
-3. Waits until npm serves the version, then creates the `vX.Y.Z` tag and a GitHub Release whose notes are the CHANGELOG section.
+1. Checks that `CHANGELOG.md` has a section for the version, and fails before publishing anything if not.
+2. Runs the checks and builds (`npm ci`, test, tsc, biome, build), publishes to npm via **trusted publishing** (OIDC) with provenance — no npm token is stored in the repo — and waits until npm serves the version.
+3. Builds the container image from the same commit for `linux/amd64` and `linux/arm64` and pushes `ghcr.io/miguelarios/qkb:X.Y.Z`, `:X.Y` and `:latest` (`docker-publish.yml`, authenticated with the workflow's own token).
+4. Creates the `vX.Y.Z` tag and a GitHub Release whose notes are the CHANGELOG section, with the npm tarball attached.
 
-4. Builds the container image from that tag for `linux/amd64` and `linux/arm64` and pushes `ghcr.io/miguelarios/qkb:X.Y.Z`, `:X.Y` and `:latest` (`docker-publish.yml`, authenticated with the workflow's own token).
-
-A hand-pushed `v*` tag matching `package.json` still publishes as a fallback. After a release, `Formula/qkb.rb` is bumped to the new tarball and checksum.
+The tag comes last, so it always means the version shipped; nobody pushes one by hand. A release that failed partway is finished by running the workflow by hand on `main`: whatever is already published is skipped. That only finishes the version `main` has now; once a newer one has merged, use "Re-run failed jobs" on the original run. A prerelease (`X.Y.Z-rc.1`) is published under npm's `next` tag and gets only its exact image tag; `:X.Y` and `:latest` never move to a prerelease or an older version. After a release, `Formula/qkb.rb` is bumped to the new tarball and checksum.
 
 ### Public repo hygiene
 

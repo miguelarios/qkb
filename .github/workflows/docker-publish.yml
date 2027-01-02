@@ -1,15 +1,15 @@
 # Builds the service image for linux/amd64 and linux/arm64 and pushes it to
 # GitHub Container Registry (ghcr.io/miguelarios/qkb).
 #
-# - Called by release.yml after a release: builds the vX.Y.Z tag and pushes
-#   `X.Y.Z`, `X.Y` and `latest`.
-# - Run by hand (Actions → "Publish image (GHCR)" → Run workflow): with no
-#   version it builds the chosen branch and pushes `edge`, to try an image
-#   before releasing; with a version it rebuilds that release's image (use
-#   this if the image job of a release failed).
+# - Called by release.yml during a release: builds the released commit and
+#   pushes `X.Y.Z`, `X.Y` and `latest`. If `X.Y.Z` is already there it is not
+#   rebuilt; only `X.Y` and `latest` are pointed at it.
+# - Run by hand (Actions → "Publish image (GHCR)" → Run workflow): builds the
+#   chosen branch and pushes `edge`, to try an image before releasing. To
+#   finish a release whose image failed, run release.yml instead.
 #
-# A prerelease version (X.Y.Z-rc.1) gets only its own tag: `X.Y` and `latest`
-# stay on the last full release.
+# `X.Y` and `latest` never move to a prerelease (X.Y.Z-rc.1) or to an older
+# version than the one they are on.
 #
 # Uses the workflow's own GITHUB_TOKEN; there is no registry secret.
 name: Publish image (GHCR)
@@ -17,15 +17,14 @@ on:
   workflow_call:
     inputs:
       version:
-        description: Released version (X.Y.Z); the vX.Y.Z tag is built
+        description: Version being released (X.Y.Z)
+        required: true
+        type: string
+      ref:
+        description: Commit to build; the vX.Y.Z tag does not exist yet
         required: true
         type: string
   workflow_dispatch:
-    inputs:
-      version:
-        description: Released version to rebuild (X.Y.Z). Empty builds this branch as `edge`.
-        required: false
-        type: string
 permissions:
   contents: read
 jobs:
@@ -38,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.version && format('v{0}', inputs.version) || github.ref }}
+          ref: ${{ inputs.ref || github.ref }}
       - name: Decide the tags
         id: tags
         env:
@@ -48,10 +47,20 @@ jobs:
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
           if [ -z "$VERSION" ]; then
             TAGS="$IMAGE:edge"
-          elif [ "${VERSION#*-}" != "$VERSION" ]; then
-            TAGS="$IMAGE:$VERSION"
           else
-            TAGS="$IMAGE:$VERSION,$IMAGE:${VERSION%.*},$IMAGE:latest"
+            TAGS="$IMAGE:$VERSION"
+            if [[ "$VERSION" != *-* ]]; then
+              # Every full release so far, plus this one.
+              RELEASED=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/v||; /-/d')
+              RELEASED=$(printf '%s\n' "$RELEASED" "$VERSION" | sort -V)
+              SERIES="${VERSION%.*}"
+              if [ "$(grep "^${SERIES//./\\.}\." <<<"$RELEASED" | tail -n 1)" = "$VERSION" ]; then
+                TAGS="$TAGS,$IMAGE:$SERIES"
+              fi
+              if [ "$(tail -n 1 <<<"$RELEASED")" = "$VERSION" ]; then
+                TAGS="$TAGS,$IMAGE:latest"
+              fi
+            fi
           fi
           echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -61,7 +70,26 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      - name: Reuse this version's image if it was already pushed
+        id: existing
+        if: inputs.version
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          set -euo pipefail
+          EXACT="${TAGS%%,*}"
+          if OUT=$(docker buildx imagetools inspect "$EXACT" 2>&1); then
+            echo "::notice::$EXACT already exists — not rebuilding"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            for TAG in ${TAGS//,/ }; do
+              [ "$TAG" = "$EXACT" ] || docker buildx imagetools create --tag "$TAG" "$EXACT"
+            done
+          elif ! grep -q "not found" <<<"$OUT"; then
+            echo "::error::Could not check for $EXACT: $OUT"
+            exit 1
+          fi
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: steps.existing.outputs.found != 'true'
         with:
           context: .
           platforms: linux/amd64,linux/arm64
