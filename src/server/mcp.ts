@@ -19,7 +19,9 @@
  *
  *  - Models: each one (embedder, reranker, expander) has its own lock, taken
  *    per model call, because a local model context (node-llama-cpp) must not
- *    be driven by two calls at once.
+ *    be driven by two calls at once. Queries to a remote embedding server
+ *    (`ollama`, `openai`) skip it, so a request that stalls or waits to be
+ *    retried holds up only its own caller.
  *  - SQLite: needs no lock. better-sqlite3 is synchronous, so only an `await`
  *    lets another call run, and a search awaits only on models. Nothing on
  *    the shared connection spans those awaits: tools open no transaction or
@@ -119,7 +121,11 @@ export const MAX_QUERIES_IN_A_ROW = 8;
  * Someone is waiting on a query, so queries go ahead of waiting document
  * work, and `embed()` lets them in between slices of the provider's own
  * `batchSize`. Slicing there means the provider makes the same requests as
- * for the whole call. */
+ * for the whole call.
+ *
+ * With `concurrentQueries` (a remote server) queries don't queue at all: a
+ * stalled document request, or the pause before its retry, can last minutes
+ * and must not hold up a search. Documents still go one slice at a time. */
 export function serializeProvider(provider: EmbeddingProvider): EmbeddingProvider {
   const queries: (() => Promise<void>)[] = [];
   const documents: (() => Promise<void>)[] = [];
@@ -162,16 +168,21 @@ export function serializeProvider(provider: EmbeddingProvider): EmbeddingProvide
     get modelName() {
       return provider.modelName;
     },
-    async embed(texts) {
+    batchSize: provider.batchSize,
+    concurrentQueries: provider.concurrentQueries,
+    async embed(texts, signal) {
       const size = provider.batchSize || texts.length;
       const vectors: number[][] = [];
       for (let i = 0; i < texts.length; i += size) {
         const slice = texts.slice(i, i + size);
-        vectors.push(...(await enqueue(documents, () => provider.embed(slice))));
+        vectors.push(...(await enqueue(documents, () => provider.embed(slice, signal))));
       }
       return vectors;
     },
-    embedQuery: (query) => enqueue(queries, () => provider.embedQuery(query)),
+    embedQuery: (query) =>
+      provider.concurrentQueries
+        ? provider.embedQuery(query)
+        : enqueue(queries, () => provider.embedQuery(query)),
     close: () => provider.close?.(),
   };
 }

@@ -9,8 +9,10 @@ import { loadConfig } from "../src/config.js";
 import { connect } from "../src/db/schema.js";
 import { Storage } from "../src/db/storage.js";
 import { FakeProvider } from "../src/embed/fake.js";
+import { OllamaProvider } from "../src/embed/ollama.js";
 import type { EmbeddingProvider } from "../src/embed/types.js";
 import { embedPending, ingestVault } from "../src/ingest/pipeline.js";
+import { serializeProvider } from "../src/server/mcp.js";
 
 // Ports the STRUCTURAL cases of legacy/python/tests/test_pipeline.py — the
 // provider=None path of ingest_vault (chunks stored without vectors). The
@@ -889,6 +891,61 @@ describe("ingest/pipeline (cooperative abort — options.signal)", () => {
     expect(n).toBe(1); // only the first batch's vector was actually written
     expect(new Storage(conn).pendingChunks().length).toBe(2); // rest resumable
   });
+
+  it("embedPending treats an embed() cut short by the abort as a stop, not a failure", async () => {
+    writeNote(vault, "a.md", ID1, { body: "alpha" });
+    writeNote(vault, "b.md", ID2, { body: "beta" });
+    await ingestVault(conn, cfg);
+
+    const controller = new AbortController();
+    class Remote extends FakeProvider {
+      calls = 0;
+      override async embed(texts: string[], signal?: AbortSignal): Promise<number[][]> {
+        if (++this.calls === 1) return super.embed(texts);
+        controller.abort();
+        signal?.throwIfAborted();
+        return [];
+      }
+    }
+    const n = await embedPending(conn, cfg, new Remote(DIM), {
+      batchSize: 1,
+      signal: controller.signal,
+    });
+    expect(n).toBe(1);
+    expect(new Storage(conn).pendingChunks().length).toBe(1);
+  });
+
+  it.each([
+    ["aborted", "called directly", (p: EmbeddingProvider) => p],
+    ["failed", "called directly", (p: EmbeddingProvider) => p],
+    ["aborted", "shared by the MCP server", serializeProvider],
+    ["failed", "shared by the MCP server", serializeProvider],
+  ])(
+    "embedPending keeps every finished request to a remote server when the next is %s (%s)",
+    async (how, _use, wrap) => {
+      for (let i = 0; i < 70; i++) {
+        const id = `f47ac10b-58cc-4372-a567-0e02b2c3d4${String(i).padStart(2, "0")}`;
+        writeNote(vault, `n${i}.md`, id, { body: `note ${i}` });
+      }
+      await ingestVault(conn, cfg);
+
+      const controller = new AbortController();
+      let requests = 0;
+      const fetchImpl: typeof fetch = async (_url, init) => {
+        const { input } = JSON.parse(init?.body as string);
+        if (++requests === 1) {
+          return Response.json({ embeddings: await new FakeProvider(DIM).embed(input) });
+        }
+        if (how === "aborted") controller.abort();
+        return new Response("{}", { status: 400 });
+      };
+      const provider = wrap(new OllamaProvider("http://testserver", "m", DIM, { fetchImpl }));
+      const run = embedPending(conn, cfg, provider, { signal: controller.signal });
+      if (how === "aborted") expect(await run).toBe(32);
+      else await expect(run).rejects.toThrow("HTTP 400");
+      expect(new Storage(conn).pendingChunks().length).toBe(70 - 32);
+    },
+  );
 });
 
 // A server ingests on the event loop that answers its requests, so a pass has

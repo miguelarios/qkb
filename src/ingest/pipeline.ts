@@ -107,7 +107,8 @@ export interface EmbedOptions {
   full?: boolean;
   /** Chunks per `writeVectors` transaction. Each batch commits independently,
    * so an interruption keeps prior batches and a re-run resumes from the
-   * remaining `pendingChunks()`. */
+   * remaining `pendingChunks()`. Default: 64, or for a remote provider the
+   * size of one request, so a failed request loses no finished one. */
   batchSize?: number;
   /** Called after each batch with (chunksDoneSoFar, totalPending, null). */
   onProgress?: (done: number, total: number, current: string | null) => void;
@@ -609,7 +610,9 @@ export async function embedPending(
   provider: EmbeddingProvider,
   options: EmbedOptions = {},
 ): Promise<number> {
-  const { full = false, batchSize = 64, onProgress, signal } = options;
+  const { full = false, onProgress, signal } = options;
+  const requestSize = provider.concurrentQueries ? provider.batchSize : undefined;
+  const batchSize = options.batchSize ?? requestSize ?? 64;
   const storage = new Storage(conn, cfg.vaultName);
   const model = provider.modelName;
   const dim = provider.dimension;
@@ -643,7 +646,16 @@ export async function embedPending(
       }
     }
     const batch = pending.slice(start, start + batchSize);
-    const vectors = await provider.embed(batch.map(([, text]) => text));
+    let vectors: number[][];
+    try {
+      vectors = await provider.embed(
+        batch.map(([, text]) => text),
+        signal,
+      );
+    } catch (e) {
+      if (signal?.aborted) break; // cut short by the abort, not a failure
+      throw e;
+    }
     written += storage.writeVectors(
       batch.map(([cid, text], i) => [cid, text, vectors[i] as number[]]),
     );

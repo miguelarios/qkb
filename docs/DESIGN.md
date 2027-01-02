@@ -436,16 +436,17 @@ The embedding layer supports multiple backends. The choice of provider and model
 ```ts
 // src/embed/types.ts
 interface EmbeddingProvider {
-  embed(texts: string[]): Promise<number[][]>;
+  embed(texts: string[], signal?: AbortSignal): Promise<number[][]>; // signal: cancels a remote request
   embedQuery(query: string): Promise<number[]>;
   readonly dimension: number;
   readonly modelName: string;
   readonly batchSize?: number; // texts per request / inference call
+  readonly concurrentQueries?: boolean; // embedQuery() may overlap other calls (remote servers)
   close?(): void;
 }
 ```
 
-The MCP server runs one provider call at a time. While `--watch` works through a backlog, a search's query goes ahead of waiting documents, which are embedded in slices of `batchSize` (`llama`: 1; `ollama`, `openai`: 32), so each query embedding waits for at most the slice in progress plus any queries before it (a search with query expansion embeds several). After 8 queries in a row, waiting documents get one slice, so constant searching slows the backlog but never stops it.
+The MCP server runs one provider call at a time. While `--watch` works through a backlog, a search's query goes ahead of waiting documents, which are embedded in slices of `batchSize` (`llama`: 1; `ollama`, `openai`: 32), so each query embedding waits for at most the slice in progress plus any queries before it (a search with query expansion embeds several). After 8 queries in a row, waiting documents get one slice, so constant searching slows the backlog but never stops it. Queries to `ollama` and `openai` do not queue: they go out at once, next to a document request in progress, so qkb itself never makes a search wait for a stalled or retried document batch. The embedding server still may: one that handles a single request at a time finishes its current batch first, and that wait counts against `query_timeout`.
 
 | Provider (`embedding.provider`) | Class | Notes |
 |---|---|---|
@@ -455,6 +456,8 @@ The MCP server runs one provider call at a time. While `--watch` works through a
 | `fake` | `FakeProvider` | Deterministic, offline; unit tests and CI. |
 
 All providers apply the same per-model asymmetric prompt templates (`src/embed/templates.ts`), overridable with `doc_template` / `query_template`. `modelName` is recorded in `embedding_config`, so switching provider or model forces `qkb embed --full`.
+
+`ollama` and `openai` share one HTTP call (`src/embed/http.ts`). `query_timeout` (120 s) and `doc_timeout` (300 s per batch of 32) limit the whole call, retries and pauses included, so retrying never extends the wait and a timeout is not retried. The defaults are long on purpose: a cold Ollama loads the model during the first query and abandons the load if the client hangs up, and a slow CPU needs minutes per batch. Dropped connections and HTTP 429, 502, 503 and 504 are retried with doubling pauses (`retries`, at most 2 for a query). `Retry-After` is obeyed up to 60 s for documents and 10 s for a query; a longer one fails at once and is reported. Stopping the watch loop or `qkb embed` (Ctrl-C) cancels a document request and its retries at once; finished batches stay stored.
 
 **Model switching**: The `embedding_config` table tracks which model produced the current embeddings. If the configured model differs from what's stored, the ingestion pipeline requires a `--full` re-embed. This prevents mixing vectors from incompatible models.
 
@@ -853,6 +856,9 @@ embedding:
   model_cache_dir: ~/.cache/qkb/models
   openai_base_url: ""                 # empty = unset; API key from env only (QKB_OPENAI_API_KEY), never in the file
   server_url: ""                      # empty = unset; running `qkb mcp --http` whose loaded model CLI and stdio MCP searches borrow
+  query_timeout: 120                  # ollama/openai: seconds, retries included (max 300)
+  doc_timeout: 300                    # ollama/openai: seconds per batch of 32, retries included (max 300)
+  retries: 4                          # ollama/openai: dropped connection or HTTP 429/502/503/504
   # doc_template / query_template: optional "{t}" prompt templates
 
 chunking:

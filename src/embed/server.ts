@@ -78,7 +78,7 @@ export function viaServer(
     get modelName() {
       return local.modelName;
     },
-    embed: (texts) => local.embed(texts),
+    embed: (texts, signal) => local.embed(texts, signal),
     embedQuery: async (query) => {
       if (usable) {
         try {
